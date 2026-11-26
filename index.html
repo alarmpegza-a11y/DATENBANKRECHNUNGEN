@@ -925,7 +925,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 17.11.2026 · Beanstandungstext bearbeiten</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 26.11.2026 · WV nur eigene Rechnung</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -5981,7 +5981,10 @@ function stempelNrHtml(inv){
 }
 // Roter Zusatzstempel neben dem Eingangsstempel
 function wvAny(inv){
-  return invWv(inv) || (!!inv.pdfId && DB.invoices.some(o => o.id !== inv.id && o.pdfId === inv.pdfId && invWv(o)));
+  // nur Teile DERSELBEN (Sammel-)Rechnung zaehlen: gleiches PDF UND gleiche Seiten UND gleiche Rechnungsnr.
+  // (ein hochgeladenes PDF mit vielen Rechnungen hat fuer alle dieselbe pdfId!)
+  const pk = o => JSON.stringify(o.pdfPages || null) + "|" + String(o.rechnungsnr || "");
+  return invWv(inv) || (!!inv.pdfId && DB.invoices.some(o => o.id !== inv.id && o.pdfId === inv.pdfId && pk(o) === pk(inv) && invWv(o)));
 }
 function wvStampHtml(inv, posX){
   if(!wvAny(inv)) return "";
