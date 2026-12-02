@@ -346,6 +346,11 @@
   .msglink{background:var(--accent-light);border-color:var(--accent-light);color:var(--accent);font-weight:600;text-align:left;}
   .modal-overlay{position:fixed;inset:0;background:rgba(15,20,30,.45);display:flex;align-items:center;justify-content:center;z-index:1000;padding:16px;}
   .modal{background:#fff;border-radius:10px;padding:22px;max-width:520px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.25);}
+  .modal.wide{max-width:min(1200px,94vw);max-height:92vh;overflow:auto;padding:26px 30px;}
+  .modal.wide .itemtable input{width:100%;box-sizing:border-box;padding:8px 10px;font-size:14px;}
+  .modal.wide .field{display:flex;flex-direction:column;gap:4px;}
+  .modal.wide .field input, .modal.wide .field select, .modal.wide .field textarea{width:100%;box-sizing:border-box;padding:9px 11px;font-size:14px;min-height:40px;}
+  .modal.wide .row{display:flex;}
   .sharelink{background:var(--surface);border-radius:6px;padding:8px 10px;font-size:13px;margin-bottom:14px;}
   a.btnlink{display:inline-block;padding:8px 14px;border-radius:6px;border:1px solid var(--border);color:var(--text);text-decoration:none;font-size:13px;font-weight:500;}
   a.btnlink.primary{background:var(--accent);border-color:var(--accent);color:#fff;}
@@ -934,7 +939,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 02.12.2026 · Regien & Mehrpreise</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 02.12.2026 b · Grössere Fenster</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -4410,7 +4415,7 @@ function exportBeanstandungen(invs, name){
         <textarea data-bt="${i.id}" rows="${Math.min(8, Math.max(3, (i.beanstandungText ? i.beanstandungText.split("\n").length : beanPunkte(i).length) + 1))}" style="width:100%;margin-top:6px;font:inherit;">${escapeHtml(i.beanstandungText || beanPunkte(i).map(x => "– " + x).join("\n"))}</textarea>
         <input type="text" data-bk="${i.id}" value="${escapeAttr((i.pruefung && i.pruefung.kommentar) || "")}" placeholder="Bemerkung (optional)" style="width:100%;margin-top:4px;">
       </div>`).join("")}</div>
-    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;"><button id="beCancel">Abbrechen</button><button class="primary" id="beGo">📄 PDF erstellen</button></div>`);
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;"><button id="beCancel">Abbrechen</button><button class="primary" id="beGo">📄 PDF erstellen</button></div>`, "wide");
   document.getElementById("beCancel").addEventListener("click", closeModal);
   document.getElementById("beGo").addEventListener("click", async ()=>{
     for(const i of invs){
@@ -4529,7 +4534,7 @@ function openRegKalSuche(onPick, onCancel){
       <input id="rkQ" placeholder="Kunde, Adresse, Auftragsnr., Notiz …" style="flex:3;min-width:220px;">
     </div>
     <div id="rkList" style="max-height:55vh;overflow:auto;margin-top:8px;"></div>
-    <div style="text-align:right;margin-top:8px;"><button id="rkClose">Zurück</button></div>`);
+    <div style="text-align:right;margin-top:8px;"><button id="rkClose">Zurück</button></div>`, "wide");
   let hits = [];
   const draw = () => {
     const team = document.getElementById("rkTeam").value, q = document.getElementById("rkQ").value.trim().toLowerCase();
@@ -4577,7 +4582,7 @@ function openRegieEditor(r0, fromInv, state){
       <label class="field" style="flex:0 0 130px;margin:0;"><span>Nr.</span><input data-rg="nr" value="${escapeAttr(r.nr||"")}"></label>
       <label class="field" style="flex:0 0 150px;margin:0;"><span>Art</span><select data-rg="typ">${["Regie","Mehrpreis","Minderpreis","Nachtrag"].map(t=>`<option ${r.typ===t?"selected":""}>${t}</option>`).join("")}</select></label>
       <label class="field" style="flex:0 0 130px;margin:0;"><span>Datum</span><input data-rg="datum" value="${escapeAttr(r.datum||"")}" placeholder="TT.MM.JJJJ"></label>
-      <label class="field" style="flex:1;min-width:160px;margin:0;"><span>Ausgeführt von (Gruppe / Sub)</span><input data-rg="gruppe" value="${escapeAttr(r.gruppe||"")}"></label>
+      <label class="field" style="flex:1;min-width:240px;margin:0;"><span>Ausgeführt von (Gruppe / Sub)</span><input data-rg="gruppe" value="${escapeAttr(r.gruppe||"")}"></label>
     </div>
     <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:8px;align-items:flex-end;">
       <label class="field" style="flex:2;min-width:200px;margin:0;"><span>Kunde</span><input data-rg="kunde" value="${escapeAttr(r.kunde||"")}"></label>
@@ -4586,7 +4591,7 @@ function openRegieEditor(r0, fromInv, state){
       <button class="small" id="rgKal" type="button">📅 Auftrag in Gruppen suchen</button>
     </div>
     <div class="section-title">Positionen</div>
-    <div class="tablewrap"><table class="itemtable"><thead><tr><th>Beschreibung</th><th style="width:80px;">Menge</th><th style="width:70px;">Einh.</th><th style="width:95px;">EP CHF</th><th style="width:105px;">Betrag CHF</th><th></th></tr></thead><tbody id="rgPos"></tbody></table></div>
+    <div class="tablewrap"><table class="itemtable"><thead><tr><th>Beschreibung</th><th style="width:110px;">Menge</th><th style="width:90px;">Einh.</th><th style="width:130px;">EP CHF</th><th style="width:140px;">Betrag CHF</th><th style="width:40px;"></th></tr></thead><tbody id="rgPos"></tbody></table></div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
       <button class="small" id="rgAdd" type="button">＋ Position</button>
       <b id="rgTot"></b></div>
@@ -4605,7 +4610,7 @@ function openRegieEditor(r0, fromInv, state){
         ${ro ? "" : `<button id="rgSave" type="button">💾 Speichern</button>`}
         ${ro || r.status === "verrechnet" || r.status === "buchhaltung" || r.status === "storniert" ? "" : `<button class="primary" id="rgSend" type="button">📤 Speichern &amp; an Buchhaltung</button>`}
       </div>
-    </div>`);
+    </div>`, "wide");
   const posEl = document.getElementById("rgPos"), totEl = document.getElementById("rgTot");
   const showTot = () => { totEl.textContent = `Total CHF ${formatCHF(regTotal(r))} (exkl. MwSt)`; };
   const drawPos = () => {
@@ -6145,7 +6150,7 @@ function openMergeAnalysis(){
           </div>
         </div>
       </label>`).join("")}</div>
-    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;"><button id="mgCancel">Abbrechen</button><button class="primary" id="mgGo">🔗 Ausgewählte zusammenführen</button></div>`);
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;"><button id="mgCancel">Abbrechen</button><button class="primary" id="mgGo">🔗 Ausgewählte zusammenführen</button></div>`, "wide");
   document.getElementById("mgCancel").addEventListener("click", closeModal);
   document.getElementById("mgGo").addEventListener("click", async ()=>{
     const pick = [...document.querySelectorAll("[data-mg]")].filter(c=>c.checked).map(c=>groups[+c.dataset.mg]);
@@ -6250,12 +6255,12 @@ function invoiceLinkLabel(inv){
 }
 
 function closeModal(){ const m = document.getElementById("modalRoot"); if(m) m.remove(); }
-function showModal(html){
+function showModal(html, size){
   closeModal();
   const m = document.createElement("div");
   m.id = "modalRoot";
   m.className = "modal-overlay";
-  m.innerHTML = `<div class="modal">${html}</div>`;
+  m.innerHTML = `<div class="modal${size ? " " + size : ""}">${html}</div>`;
   m.addEventListener("click", e=>{ if(e.target===m) closeModal(); });
   document.body.appendChild(m);
   return m;
