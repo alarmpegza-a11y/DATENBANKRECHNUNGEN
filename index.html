@@ -404,6 +404,7 @@
     <button class="navbtn" data-view="projects">🏗️ Aufträge <span class="nbadge" id="projBadge"></span></button>
     <button class="navbtn" data-view="invoices">🧾 Alle Rechnungen <span class="nbadge" id="reviewBadge"></span></button>
     <button class="navbtn" data-view="suppliers">🏢 Subunternehmer</button>
+    <button class="navbtn" data-view="regien">🛠️ Regien &amp; Mehrpreise <span class="nbadge" id="regBadge"></span></button>
     <button class="navbtn" data-view="messages">💬 Nachrichten <span class="nbadge" id="msgBadge"></span></button>
     <div class="navsec">Verwaltung</div>
     <button class="navbtn" data-view="settings">💰 Preise &amp; Einstellungen</button>
@@ -448,12 +449,13 @@ const KNOWN_SUPPLIERS = [
   { hint: "sui innova", name: "SUI INNOVA GmbH" },
 ];
 
-const DEFAULT_PERMISSIONS = { deleteAuftraege: false, deleteSubunternehmer: false, deleteAnyRechnung: false, editPreise: false, stempeln: false, nurStempel: false };
+const DEFAULT_PERMISSIONS = { deleteAuftraege: false, deleteSubunternehmer: false, deleteAnyRechnung: false, editPreise: false, stempeln: false, nurStempel: false, buchhaltung: false };
 
 let DB = { projects: [], invoices: [], subs: [], settings: {}, msgsIn: [], msgsOut: [], categories: DEFAULT_CATEGORIES.slice() };
 let allUsers = []; // fuer die Benutzerverwaltung (Admin)
 let currentUser = null;     // { uid, email } von Firebase Auth
 let currentProfile = null;  // { email, role, permissions } aus Firestore users/{uid}
+let unsubRegien = null;
 let unsubProjects = null, unsubInvoices = null, unsubProfile = null, unsubUsers = null, unsubSubs = null, unsubSettings = null, unsubMsgIn = null, unsubMsgOut = null;
 let seenMsgIds = null;
 
@@ -569,6 +571,13 @@ function startDataListeners(){
     DB.msgsOut = snap.docs.map(d=>({ id: d.id, ...d.data() }));
     renderFromSnapshot();
   }, (err)=> showDbError("nachrichten", err));
+  if(unsubRegien) unsubRegien();
+  unsubRegien = window.fb.watchCollection("regien", (snap)=>{
+    DB.regien = snap.docs.map(d=>({ id: d.id, ...d.data() }));
+    DB.regienError = "";
+    rememberShadow("regien", snap);
+    renderFromSnapshot();
+  }, (err)=>{ DB.regien = []; DB.regienError = String(err && (err.code || err.message) || err); if(currentView==="regien") render(); });
   unsubSettings = window.fb.watchCollection("einstellungen", (snap)=>{
     const g = snap.docs.find(d=>d.id==="global");
     DB.settings = g ? g.data() : {};
@@ -771,7 +780,7 @@ function translateAuthError(e){
 }
 
 /* ============================= AENDERUNGSVERLAUF (wer hat wann was geaendert) ============================= */
-const AUDIT_COLS = new Set(["invoices", "projects", "subunternehmer", "einstellungen"]);
+const AUDIT_COLS = new Set(["invoices", "projects", "subunternehmer", "einstellungen", "regien"]);
 const AUDIT_IGNORE = new Set(["geaendertVon","geaendertAm","geaendertName","verlauf","updatedAt","updatedBy","createdAt","createdBy","createdByEmail","rawText","id"]);
 const FIELD_LABELS = {
   lieferant:"Lieferant", rechnungsnr:"Rechnungsnr.", datum:"Datum", total:"Betrag", objekt:"Objekt", haus:"Haus", items:"Positionen",
@@ -925,7 +934,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 26.11.2026 · WV nur eigene Rechnung</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 02.12.2026 · Regien & Mehrpreise</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -1931,6 +1940,9 @@ function updateBadges(){
   setBadge("projBadge", 0); // Aufträge sind nur die Liste – fehlende ABs werden unter ② Prüfen verlangt
   setBadge("reviewBadge", DB.invoices.filter(abklOffen).length);
   setBadge("msgBadge", nMsg);
+  // Buchhaltung: zu verrechnende Regien · alle anderen: eigene noch nicht abgegebene
+  setBadge("regBadge", hasPerm("buchhaltung") ? (DB.regien||[]).filter(r => r.status === "buchhaltung").length
+    : (DB.regien||[]).filter(r => (r.status||"offen") === "offen" && r.createdBy === (currentUser && currentUser.uid)).length);
   setBadge("printBadge", readyToPrintCount());
   { const neuInv = DB.invoices.filter(i=>invPrintState(i)==="neu"); const np = new Set(neuInv.map(i=>i.projectId));
     setBadge("checkBadge", neuInv.length + computeProjectTodos().filter(t => !(t.kind==="ab" && np.has(t.projectId))).length); }
@@ -1961,6 +1973,7 @@ function render(){
   else if(currentView==="home") renderHome();
   else if(currentView==="admin") renderAdmin();
   else if(currentView==="stempel") renderStempel();
+  else if(currentView==="regien") renderRegien();
   lastRenderedView = currentView;
   setTimeout(()=>{ if(currentUser) { assiInit(); if(ASSI.open) assiRender(); } }, 0);
 }
@@ -2139,6 +2152,10 @@ async function handleFiles(fileList){
             try{ await window.fb.setDocMerge("invoices", existing.id, { duplikatVersuche: existing.duplikatVersuche }); }catch(e){}
             appendDuplicateCard(existing, file.name);
           }
+          if(existing.pruefung && existing.pruefung.status === "beanstandet"){
+            statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(existing, parsed.total));
+            toast(`⚠ ${existing.rechnungsnr}: diese Rechnung wurde bereits beanstandet!`);
+          }
           continue;
         }
         parsed._filename = file.name;
@@ -2146,6 +2163,8 @@ async function handleFiles(fileList){
         parsed._rawText = g.allText;
         parsed._ocrUsed = g.sources.includes("ocr");
         parsed._getPdfId = getPdfId;
+        { const alt = beanstandetFrueher(parsed);
+          if(alt){ statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(alt, parsed.total)); toast(`⚠ ${alt.rechnungsnr}: wurde bereits beanstandet!`); } }
         await appendReviewCard(parsed);
       }
       if(dupInfo.length) statusEl.insertAdjacentHTML("beforeend", `<div class="flag" style="margin-top:4px;">${dupInfo.map(escapeHtml).join("<br>")}</div>`);
@@ -3458,7 +3477,7 @@ function renderAdmin(){
     <p class="subtitle">${allUsers.length} Benutzer registriert${pendingCount>0 ? ` — <b style="color:var(--danger)">${pendingCount} warten auf Freischaltung</b>` : ""}.</p>
     <div class="card">
       <table>
-        <thead><tr><th>E-Mail</th><th>Status</th><th>Rolle</th><th>Aufträge löschen</th><th>Subunternehmer löschen</th><th>Beliebige Rechnung löschen</th><th>Preise bearbeiten</th><th title="Darf im Tab „Stempel“ eigene Dokumente abstempeln">Stempeln</th><th title="Sieht nur den Tab „Stempel“ (keine Rechnungsprüfung)">Nur Stempel</th><th title="Erscheinen im Stempel bei Mat.preis">Initialen</th><th title="Wird in Briefen, E-Mails und Nachrichten verwendet">Name</th></tr></thead>
+        <thead><tr><th>E-Mail</th><th>Status</th><th>Rolle</th><th>Aufträge löschen</th><th>Subunternehmer löschen</th><th>Beliebige Rechnung löschen</th><th>Preise bearbeiten</th><th title="Darf im Tab „Stempel“ eigene Dokumente abstempeln">Stempeln</th><th title="Sieht nur den Tab „Stempel“ (keine Rechnungsprüfung)">Nur Stempel</th><th title="Darf Regien/Mehrpreise als verrechnet (erledigt) markieren">Buchhaltung</th><th title="Erscheinen im Stempel bei Mat.preis">Initialen</th><th title="Wird in Briefen, E-Mails und Nachrichten verwendet">Name</th></tr></thead>
         <tbody>
           ${allUsers.map(u=>`
             <tr data-uid="${u.id}" class="${u.role!=="admin" && !u.approved ? "needs-review" : ""}">
@@ -3485,6 +3504,7 @@ function renderAdmin(){
               <td><input type="checkbox" data-perm="editPreise" ${u.permissions?.editPreise?"checked":""} ${u.role==="admin"?"disabled":""}></td>
               <td><input type="checkbox" data-perm="stempeln" ${u.permissions?.stempeln||u.role==="admin"?"checked":""} ${u.role==="admin"?"disabled":""}></td>
               <td><input type="checkbox" data-perm="nurStempel" ${u.permissions?.nurStempel?"checked":""} ${u.role==="admin"?"disabled":""}></td>
+              <td><input type="checkbox" data-perm="buchhaltung" ${u.permissions?.buchhaltung||u.role==="admin"?"checked":""} ${u.role==="admin"?"disabled":""}></td>
               <td><input type="text" data-initialen="${u.id}" value="${escapeAttr(u.initialen||"")}" placeholder="${escapeAttr(defaultInitials(u.email))}" maxlength="5" style="width:70px;text-transform:uppercase;"></td>
               <td><input type="text" data-anzeigename="${u.id}" value="${escapeAttr(u.anzeigename||"")}" placeholder="z.B. Ajdin Slijepcevic" style="width:180px;"></td>
             </tr>
@@ -4107,7 +4127,9 @@ function checkInvoice(inv){
   }
   if(abklOffen(inv)) f.push({ level:"warn", text:`📌 Abklärung offen: ${inv.abklaerung.notiz || "–"} (${inv.abklaerung.von || ""})` });
   const ohneAB = invOhneAB(inv);
-  (inv.duplikatVersuche||[]).forEach(d => f.push({ level:"info", text:`Diese Rechnung wurde am ${d.am} erneut zugestellt (${d.datei||"Datei"}) – nicht doppelt gespeichert.` }));
+  { const alt = beanstandetFrueher(inv, inv.id);
+    if(alt) f.push({ level:"danger", text:`Diese Rechnungsnr. wurde bereits beanstandet${alt.pruefung && alt.pruefung.at ? " am " + String(alt.pruefung.at).split(",")[0] : ""} (Betrag damals CHF ${fmt(+alt.total||0)}${Math.abs((+alt.total||0) - (+inv.total||0)) < 0.01 ? " – GLEICHER Betrag, nicht korrigiert" : ""})${alt.beanstandungText ? ": " + shortText(alt.beanstandungText, 120) : ""}.` }); }
+  (inv.duplikatVersuche||[]).forEach(d => f.push({ level: (inv.pruefung && inv.pruefung.status === "beanstandet") ? "danger" : "info", text:`Diese Rechnung wurde am ${d.am} erneut zugestellt (${d.datei||"Datei"}) – nicht doppelt gespeichert.` }));
   if(ohneAB) f.push({ level:"ok", text:`Keine AB vorhanden – bestätigt${inv.ohneAB && inv.ohneABvon ? ` von ${inv.ohneABvon}` : (!inv.ohneAB ? " (für das ganze Objekt)" : "")}. Preise werden trotzdem geprüft.` });
   if(p && !ohneAB && (houses.length > 1 || allAbs.some(a=>a.haus))){
     if(!invHaus){
@@ -4407,6 +4429,231 @@ async function doExportBeanstandungen(invs, name){
   const stamp = `${new Date().toLocaleDateString("de-CH")} ${initialsFor(currentUser.email)}`;
   for(const inv of invs){ inv.beanstandungExport = stamp; try{ await window.fb.setDocMerge("invoices", inv.id, { beanstandungExport: stamp }); }catch(e){} }
   if(["print","check"].includes(currentView)) renderPrintCenter();
+}
+
+/* ============================= REGIEN & MEHRPREISE ============================= */
+const REG_STATUS = {
+  offen:       { label: "In Erfassung",    cls: "neutral" },
+  buchhaltung: { label: "Bei Buchhaltung", cls: "warn" },
+  verrechnet:  { label: "Verrechnet ✓",    cls: "ok" },
+  storniert:   { label: "Storniert",       cls: "neutral" },
+};
+let REG = { filter: "aktiv", q: "" };
+const regAktiv = r => (r.status||"offen") !== "verrechnet" && r.status !== "storniert";
+function regPosBetrag(x){ return num(x.betrag) != null ? +x.betrag : (num(x.menge)||0) * (num(x.ep)||0); }
+function regTotal(r){ return roundNum((r.positionen||[]).reduce((s,x)=> s + regPosBetrag(x), 0)); }
+function regNextNr(){
+  const y = new Date().getFullYear();
+  const n = (DB.regien||[]).map(r => String(r.nr||"")).filter(x => x.startsWith("R-" + y + "-")).map(x => parseInt(x.split("-")[2], 10) || 0);
+  return `R-${y}-${String((n.length ? Math.max(...n) : 0) + 1).padStart(3, "0")}`;
+}
+function regDateKey(d){ const m = String(d||"").match(/(\d{1,2})\.(\d{1,2})\.(\d{2,4})/); return m ? `${m[3].length===2?"20"+m[3]:m[3]}${m[2].padStart(2,"0")}${m[1].padStart(2,"0")}` : ""; }
+function regSearchText(r){ return [r.nr, r.typ, r.kunde, r.baustelle, r.auftragsnummer, r.gruppe, r.bemerkung, r.kundenRechnungNr, ...(r.positionen||[]).map(x=>x.text)].join(" ").toLowerCase(); }
+// Subunternehmer-Rechnungen mit "weiter verrechnen", die noch in keiner Regie stecken
+function wvOhneRegie(){
+  const used = new Set((DB.regien||[]).flatMap(r => r.invoiceIds || []));
+  return DB.invoices.filter(i => invWv(i) && !used.has(i.id));
+}
+async function saveRegie(r){
+  const { id, ...data } = r;
+  data.total = regTotal(r);
+  try{
+    if(id){ await window.fb.setDocMerge("regien", id, stripUndef(data)); return id; }
+    return await window.fb.addDoc("regien", stripUndef({ ...data, createdBy: currentUser.uid, createdByEmail: currentUser.email, createdAt: window.fb.serverTimestamp() }));
+  }catch(err){ showSaveError(err); throw err; }
+}
+function regienRulesHint(){
+  return `<div class="fd danger"><span class="fdi">✗</span><span>Regien können noch nicht gelesen/gespeichert werden (${escapeHtml(DB.regienError)}). Bitte in Firebase die Firestore-Regeln um den Block <b>„Regien &amp; Mehrpreise“</b> ergänzen.</span></div>`;
+}
+function renderRegien(){
+  const all = (DB.regien||[]).slice().sort((a,b)=> regDateKey(b.datum).localeCompare(regDateKey(a.datum)) || String(b.nr||"").localeCompare(String(a.nr||"")));
+  const inFilter = (r, k) => k === "alle" ? true : k === "aktiv" ? regAktiv(r) : (r.status||"offen") === k;
+  const cnt = k => all.filter(r => inFilter(r, k)).length;
+  const list = all.filter(r => inFilter(r, REG.filter));
+  const offenSum = all.filter(regAktiv).reduce((s,r)=>s+regTotal(r),0);
+  const wv = wvOhneRegie();
+  const chip = (k, l) => `<button class="tab ${REG.filter===k?"active":""}" data-rf="${k}">${l} (${cnt(k)})</button>`;
+  mainEl.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+      <div><h1 style="margin-bottom:4px;">🛠️ Regien &amp; Mehrpreise</h1>
+        <p class="subtitle" style="margin:0;">Regien und Mehrpreise für Kunden erfassen, damit nichts vergessen geht. Die Buchhaltung markiert sie als <b>verrechnet</b>. Noch nicht verrechnet: <b>CHF ${formatCHF(offenSum)}</b></p></div>
+      <button class="primary" id="regNew" style="font-size:15px;">＋ Neue Regie / Mehrpreis</button>
+    </div>
+    ${DB.regienError ? regienRulesHint() : ""}
+    ${wv.length ? `<div class="card" style="border-left:4px solid var(--danger);padding:10px 16px;">
+      <b>↗ ${wv.length} Subunternehmer-Rechnung(en) „weiter verrechnen“ ohne Regie</b>
+      <div class="muted" style="font-size:12.5px;margin:2px 0 6px;">Mit einem Klick als Regie/Mehrpreis für den Kunden übernehmen – Baustelle, Auftragsnr. und Positionen werden vorausgefüllt.</div>
+      <div class="tablewrap"><table><tbody>${wv.slice(0, 40).map(i => { const p = DB.projects.find(x=>x.id===i.projectId); return `<tr>
+        <td>${escapeHtml(i.datum||"")}</td><td>${escapeHtml(i.lieferant||"")}</td><td>${escapeHtml(i.rechnungsnr||"")}</td><td>${escapeHtml(p ? p.name : (i.objekt||""))}</td><td class="num">CHF ${formatCHF(+i.total||0)}</td>
+        <td style="white-space:nowrap;"><button class="small primary" data-regfrominv="${i.id}">→ Als Regie erfassen</button></td></tr>`; }).join("")}</tbody></table></div></div>` : ""}
+    <div class="tabs">${chip("aktiv","Offen")}${chip("buchhaltung","Bei Buchhaltung")}${chip("verrechnet","Verrechnet")}${chip("alle","Alle")}</div>
+    <div id="searchSlot"></div>
+    <div class="card" style="padding:0;"><div class="tablewrap"><table>
+      <thead><tr><th>Nr.</th><th>Datum</th><th>Art</th><th>Kunde</th><th>Baustelle</th><th>Auftragsnr.</th><th class="num">Betrag CHF</th><th>Status</th><th></th></tr></thead>
+      <tbody>${list.length ? list.map(r => { const st = REG_STATUS[r.status||"offen"] || REG_STATUS.offen; return `<tr style="cursor:pointer;" data-regopen="${r.id}">
+        <td><b>${escapeHtml(r.nr||"")}</b></td><td>${escapeHtml(r.datum||"")}</td><td>${escapeHtml(r.typ||"Regie")}</td>
+        <td>${escapeHtml(r.kunde||"—")}</td><td>${escapeHtml(r.baustelle||"—")}</td><td>${escapeHtml(r.auftragsnummer||"—")}</td>
+        <td class="num">${formatCHF(regTotal(r))}</td>
+        <td><span class="pill ${st.cls}">${st.label}</span>${r.status==="verrechnet" ? `<div class="muted" style="font-size:11px;">${r.kundenRechnungNr ? "Rg. " + escapeHtml(r.kundenRechnungNr) + " · " : ""}${escapeHtml(r.verrechnetAm||"")}</div>` : ""}</td>
+        <td style="white-space:nowrap;">${r.status==="buchhaltung" && hasPerm("buchhaltung") ? `<button class="small primary" data-regdone="${r.id}">✓ Verrechnet</button>` : ""}</td></tr>`; }).join("")
+        : `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">Keine Einträge.</td></tr>`}</tbody>
+    </table></div></div>`;
+  addSearchBox(document.getElementById("searchSlot"), "Suchen: Kunde, Baustelle, Auftragsnr., Text …", q => { REG.q = q; regFilterRows(); });
+  const sb = document.querySelector("#searchSlot input"); if(sb && REG.q){ sb.value = REG.q; regFilterRows(); }
+  mainEl.querySelectorAll("[data-rf]").forEach(b => b.addEventListener("click", ()=>{ REG.filter = b.dataset.rf; renderRegien(); }));
+  document.getElementById("regNew").addEventListener("click", ()=> openRegieEditor(null));
+  mainEl.querySelectorAll("[data-regopen]").forEach(tr => tr.addEventListener("click", e => { if(e.target.closest("button")) return; const r = DB.regien.find(x=>x.id===tr.dataset.regopen); if(r) openRegieEditor(r); }));
+  mainEl.querySelectorAll("[data-regdone]").forEach(b => b.addEventListener("click", ()=> markRegieVerrechnet(DB.regien.find(r=>r.id===b.dataset.regdone))));
+  mainEl.querySelectorAll("[data-regfrominv]").forEach(b => b.addEventListener("click", ()=> openRegieEditor(null, DB.invoices.find(i=>i.id===b.dataset.regfrominv))));
+}
+function regFilterRows(){
+  const q = String(REG.q||"").toLowerCase();
+  mainEl.querySelectorAll("[data-regopen]").forEach(tr => { const r = (DB.regien||[]).find(x=>x.id===tr.dataset.regopen); tr.style.display = r && matchesQuery(regSearchText(r), q) ? "" : "none"; });
+}
+async function markRegieVerrechnet(r){
+  if(!r) return;
+  if(!hasPerm("buchhaltung")){ toast("Nur die Buchhaltung kann als verrechnet markieren."); return; }
+  const nr = prompt(`${r.nr} als VERRECHNET markieren.\n\nRechnungsnr. an den Kunden (optional):`, r.kundenRechnungNr || "");
+  if(nr === null) return;
+  const upd = { status: "verrechnet", kundenRechnungNr: nr.trim(), verrechnetAm: new Date().toLocaleDateString("de-CH"), verrechnetVon: currentUser.email };
+  Object.assign(r, upd);
+  try{ await window.fb.setDocMerge("regien", r.id, upd); toast(`${r.nr} als verrechnet markiert.`); }catch(err){ showSaveError(err); }
+  if(currentView === "regien") renderRegien();
+}
+// Auftrag in den Kalendern (alle Gruppen) suchen
+function openRegKalSuche(onPick, onCancel){
+  loadExtern();
+  showModal(`<h2>📅 Auftrag in den Gruppen suchen</h2>
+    <div class="row" style="gap:8px;flex-wrap:wrap;">
+      <select id="rkTeam" style="flex:1;min-width:180px;"><option value="">– alle Gruppen –</option>${kalTeams().map(t=>`<option value="${escapeAttr(t.name)}">${escapeHtml(t.name)} (${t.n})</option>`).join("")}</select>
+      <input id="rkQ" placeholder="Kunde, Adresse, Auftragsnr., Notiz …" style="flex:3;min-width:220px;">
+    </div>
+    <div id="rkList" style="max-height:55vh;overflow:auto;margin-top:8px;"></div>
+    <div style="text-align:right;margin-top:8px;"><button id="rkClose">Zurück</button></div>`);
+  let hits = [];
+  const draw = () => {
+    const team = document.getElementById("rkTeam").value, q = document.getElementById("rkQ").value.trim().toLowerCase();
+    hits = (EXT.raw||[]).filter(e => !team || (e.team || e.quelle) === team)
+      .filter(e => matchesQuery([e.kunde, e.adresse, e.auftragsNr, e.memo, e.team, e.datum].join(" ").toLowerCase(), q))
+      .sort((a,b) => String(b.datum||"").localeCompare(String(a.datum||""))).slice(0, 150);
+    document.getElementById("rkList").innerHTML = !EXT.loaded ? `<div class="muted" style="padding:12px;">Kalender wird geladen …</div>` : hits.length ? `<table><tbody>${hits.map((e,k)=>`<tr style="cursor:pointer;" data-rk="${k}">
+      <td style="white-space:nowrap;">${escapeHtml(e.datum ? String(e.datum).split("-").reverse().join(".") : "")}<div class="muted" style="font-size:11px;">${escapeHtml(e.team||e.quelle||"")}</div></td>
+      <td><b>${escapeHtml(e.kunde||"")}</b><div style="font-size:12px;">${escapeHtml(e.adresse||"")}</div></td>
+      <td style="white-space:nowrap;">${escapeHtml(e.auftragsNr||"")}</td><td class="muted" style="font-size:12px;">${escapeHtml(shortText(e.memo||"", 70))}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="muted" style="padding:12px;">Nichts gefunden.</div>`;
+    document.querySelectorAll("[data-rk]").forEach(tr => tr.addEventListener("click", ()=> onPick(hits[+tr.dataset.rk])));
+  };
+  document.getElementById("rkTeam").addEventListener("change", draw);
+  document.getElementById("rkQ").addEventListener("input", draw);
+  document.getElementById("rkClose").addEventListener("click", ()=> onCancel());
+  draw(); if(!EXT.loaded) setTimeout(()=>{ if(document.getElementById("rkList")) draw(); }, 2500);
+  document.getElementById("rkQ").focus();
+}
+// r0 = gespeicherte Regie (oder null), fromInv = Sub-Rechnung als Vorlage, state = Zwischenstand (nach Kalendersuche)
+function openRegieEditor(r0, fromInv, state){
+  const neu = !r0;
+  const r = state || (r0 ? JSON.parse(JSON.stringify(r0)) : { nr: regNextNr(), typ: "Regie", status: "offen", datum: new Date().toLocaleDateString("de-CH", { day:"2-digit", month:"2-digit", year:"numeric" }), kunde: "", baustelle: "", auftragsnummer: "", gruppe: "", bemerkung: "", positionen: [], invoiceIds: [] });
+  if(fromInv && !state){
+    const p = DB.projects.find(x=>x.id===fromInv.projectId);
+    const k = extFor(fromInv, p)[0];
+    r.baustelle = (k && k.adresse) || (p ? p.name : fromInv.objekt || "");
+    r.auftragsnummer = fromInv.auftragsnummer || (p ? auftragsNrOf(p) : "");
+    r.kunde = (k && k.kunde) || "";
+    r.gruppe = fromInv.lieferant || "";
+    r.datum = fromInv.datum || r.datum;
+    r.bemerkung = `Aus Rechnung ${fromInv.lieferant||""} ${fromInv.rechnungsnr||""}`;
+    const posText = it => { const l = String(displayLabel(it.label) || ""); const parts = l.split(/\s+[–-]\s+/); const head = parts[0].replace(/[\d'.,\s]+$/,"").trim();
+      const rest = parts.slice(1).join(" – ").trim(); return (head && !/^[\d.,\s]*$/.test(head) ? head + (rest ? " – " + rest : "") : rest) || catLabel(it.category); };
+    r.positionen = (fromInv.items||[]).map(it => ({ text: posText(it), menge: num(it.menge), einheit: it.einheit || "", ep: num(it.ep) != null ? num(it.ep) : (num(it.menge) ? roundNum((num(it.preis)||0) / num(it.menge)) : num(it.preis)), betrag: null }));
+    r.invoiceIds = [fromInv.id];
+  }
+  const ro = r.status === "verrechnet" && !hasPerm("buchhaltung");
+  const st = REG_STATUS[r.status||"offen"] || REG_STATUS.offen;
+  showModal(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <h2 style="margin:0;">🛠️ ${neu ? "Neue Regie / Mehrpreis" : escapeHtml(r.nr)}</h2>
+      <span class="pill ${st.cls}">${st.label}</span></div>
+    ${DB.regienError ? regienRulesHint() : ""}
+    <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:10px;">
+      <label class="field" style="flex:0 0 130px;margin:0;"><span>Nr.</span><input data-rg="nr" value="${escapeAttr(r.nr||"")}"></label>
+      <label class="field" style="flex:0 0 150px;margin:0;"><span>Art</span><select data-rg="typ">${["Regie","Mehrpreis","Minderpreis","Nachtrag"].map(t=>`<option ${r.typ===t?"selected":""}>${t}</option>`).join("")}</select></label>
+      <label class="field" style="flex:0 0 130px;margin:0;"><span>Datum</span><input data-rg="datum" value="${escapeAttr(r.datum||"")}" placeholder="TT.MM.JJJJ"></label>
+      <label class="field" style="flex:1;min-width:160px;margin:0;"><span>Ausgeführt von (Gruppe / Sub)</span><input data-rg="gruppe" value="${escapeAttr(r.gruppe||"")}"></label>
+    </div>
+    <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:8px;align-items:flex-end;">
+      <label class="field" style="flex:2;min-width:200px;margin:0;"><span>Kunde</span><input data-rg="kunde" value="${escapeAttr(r.kunde||"")}"></label>
+      <label class="field" style="flex:2;min-width:200px;margin:0;"><span>Baustelle / Adresse</span><input data-rg="baustelle" value="${escapeAttr(r.baustelle||"")}"></label>
+      <label class="field" style="flex:1;min-width:140px;margin:0;"><span>Auftragsnr.</span><input data-rg="auftragsnummer" value="${escapeAttr(r.auftragsnummer||"")}"></label>
+      <button class="small" id="rgKal" type="button">📅 Auftrag in Gruppen suchen</button>
+    </div>
+    <div class="section-title">Positionen</div>
+    <div class="tablewrap"><table class="itemtable"><thead><tr><th>Beschreibung</th><th style="width:80px;">Menge</th><th style="width:70px;">Einh.</th><th style="width:95px;">EP CHF</th><th style="width:105px;">Betrag CHF</th><th></th></tr></thead><tbody id="rgPos"></tbody></table></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
+      <button class="small" id="rgAdd" type="button">＋ Position</button>
+      <b id="rgTot"></b></div>
+    <label class="field" style="margin-top:8px;"><span>Bemerkung (z.B. wer hat bestellt, Rapport-Nr.)</span><textarea data-rg="bemerkung" rows="2" style="width:100%;font:inherit;">${escapeHtml(r.bemerkung||"")}</textarea></label>
+    ${r.status==="verrechnet" ? `<div class="fd ok"><span class="fdi">✓</span><span>Verrechnet am ${escapeHtml(r.verrechnetAm||"")} von ${escapeHtml(nameFromEmail(r.verrechnetVon||""))}${r.kundenRechnungNr ? ` · Kunden-Rechnung ${escapeHtml(r.kundenRechnungNr)}` : ""}</span></div>` : ""}
+    ${r.status==="buchhaltung" && r.anBuchhaltungAm ? `<div class="muted" style="font-size:12px;">An Buchhaltung übergeben am ${escapeHtml(r.anBuchhaltungAm)} von ${escapeHtml(nameFromEmail(r.anBuchhaltungVon||""))}</div>` : ""}
+    ${!neu && r0 ? auditHtml(r0) : ""}
+    <div style="display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap;margin-top:12px;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${!neu && hasPerm("buchhaltung") && r.status !== "verrechnet" && r.status !== "storniert" ? `<button class="primary" id="rgDone" type="button">✓ Als verrechnet markieren</button>` : ""}
+        ${!neu && r.status === "verrechnet" && hasPerm("buchhaltung") ? `<button id="rgReopen" type="button">↺ Wieder öffnen</button>` : ""}
+        ${!neu && r.status !== "verrechnet" ? `<button class="danger" id="rgStorno" type="button">${r.status==="storniert" ? "Storno aufheben" : "Stornieren"}</button>` : ""}
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button id="rgCancel" type="button">Abbrechen</button>
+        ${ro ? "" : `<button id="rgSave" type="button">💾 Speichern</button>`}
+        ${ro || r.status === "verrechnet" || r.status === "buchhaltung" || r.status === "storniert" ? "" : `<button class="primary" id="rgSend" type="button">📤 Speichern &amp; an Buchhaltung</button>`}
+      </div>
+    </div>`);
+  const posEl = document.getElementById("rgPos"), totEl = document.getElementById("rgTot");
+  const showTot = () => { totEl.textContent = `Total CHF ${formatCHF(regTotal(r))} (exkl. MwSt)`; };
+  const drawPos = () => {
+    if(!r.positionen.length) r.positionen.push({ text:"", menge:null, einheit: r.typ==="Regie" ? "h" : "Psch", ep:null, betrag:null });
+    posEl.innerHTML = r.positionen.map((x,k)=>`<tr>
+      <td><input data-rp="${k}" data-f="text" value="${escapeAttr(x.text||"")}" placeholder="${r.typ==="Regie" ? "z.B. Regie Monteur, Nische angepasst" : "z.B. Mehrpreis Trennwand statt Vorwand"}"></td>
+      <td><input type="number" step="any" data-rp="${k}" data-f="menge" value="${x.menge!=null?x.menge:""}"></td>
+      <td><input data-rp="${k}" data-f="einheit" value="${escapeAttr(x.einheit||"")}"></td>
+      <td><input type="number" step="any" data-rp="${k}" data-f="ep" value="${x.ep!=null?x.ep:""}"></td>
+      <td><input type="number" step="any" data-rp="${k}" data-f="betrag" value="${x.betrag!=null?x.betrag:""}" placeholder="${num(x.menge)!=null && num(x.ep)!=null ? formatCHF(num(x.menge)*num(x.ep)) : ""}"></td>
+      <td><button class="close-x" data-rpdel="${k}" type="button">✕</button></td></tr>`).join("");
+    showTot();
+    posEl.querySelectorAll("[data-rp]").forEach(inp => inp.addEventListener("input", ()=>{
+      const x = r.positionen[+inp.dataset.rp], f = inp.dataset.f;
+      x[f] = ["menge","ep","betrag"].includes(f) ? (inp.value === "" ? null : parseFloat(inp.value)) : inp.value;
+      showTot();
+      if(f === "menge" || f === "ep"){ const b = posEl.querySelector(`[data-rp="${inp.dataset.rp}"][data-f="betrag"]`); if(b) b.placeholder = num(x.menge)!=null && num(x.ep)!=null ? formatCHF(num(x.menge)*num(x.ep)) : ""; }
+    }));
+    posEl.querySelectorAll("[data-rpdel]").forEach(b => b.addEventListener("click", ()=>{ r.positionen.splice(+b.dataset.rpdel, 1); drawPos(); }));
+  };
+  drawPos();
+  document.querySelectorAll("[data-rg]").forEach(inp => inp.addEventListener("input", ()=>{ r[inp.dataset.rg] = inp.value; }));
+  document.querySelector('[data-rg="typ"]').addEventListener("change", e => { r.typ = e.target.value; });
+  document.getElementById("rgAdd").addEventListener("click", ()=>{ r.positionen.push({ text:"", menge:null, einheit: r.typ==="Regie" ? "h" : "Psch", ep:null, betrag:null }); drawPos(); });
+  document.getElementById("rgKal").addEventListener("click", ()=>{
+    openRegKalSuche(e => {
+      r.kunde = e.kunde || r.kunde; r.baustelle = e.adresse || r.baustelle;
+      r.auftragsnummer = extNums(e.auftragsNr)[0] || String(e.auftragsNr||"").trim() || r.auftragsnummer;
+      r.gruppe = r.gruppe || e.team || "";
+      r.kalender = { quelle: e.quelle || "", team: e.team || "", datum: e.datum || "" };
+      openRegieEditor(r0, null, r);
+    }, ()=> openRegieEditor(r0, null, r));
+  });
+  const valid = () => { if(!String(r.baustelle||"").trim() && !String(r.kunde||"").trim()){ toast("Bitte Kunde oder Baustelle eintragen."); return false; } return true; };
+  const save = async (extra) => {
+    if(!valid()) return null;
+    r.positionen = (r.positionen||[]).filter(x => String(x.text||"").trim() || num(x.betrag)!=null || num(x.ep)!=null);
+    Object.assign(r, extra || {});
+    let id = null;
+    try{ id = await saveRegie(r); }catch(e){ return null; }
+    r.id = r.id || id; closeModal(); if(currentView === "regien") renderRegien(); return id;
+  };
+  document.getElementById("rgCancel").addEventListener("click", closeModal);
+  const sv = document.getElementById("rgSave"); if(sv) sv.addEventListener("click", async ()=>{ if(await save()) toast("Gespeichert."); });
+  const sd = document.getElementById("rgSend"); if(sd) sd.addEventListener("click", async ()=>{ if(await save({ status: "buchhaltung", anBuchhaltungAm: new Date().toLocaleDateString("de-CH"), anBuchhaltungVon: currentUser.email })) toast("An Buchhaltung übergeben."); });
+  const dn = document.getElementById("rgDone"); if(dn) dn.addEventListener("click", async ()=>{ const id = await save(); if(id) await markRegieVerrechnet((DB.regien||[]).find(x=>x.id===id) || { ...r, id }); });
+  const rop = document.getElementById("rgReopen"); if(rop) rop.addEventListener("click", ()=> save({ status: "buchhaltung" }));
+  const so = document.getElementById("rgStorno"); if(so) so.addEventListener("click", async ()=>{ if(!confirm(r.status==="storniert" ? "Storno aufheben?" : "Diese Regie / diesen Mehrpreis stornieren?")) return; await save({ status: r.status==="storniert" ? "offen" : "storniert" }); });
 }
 
 /* ============================= AUFTRAGSVERZEICHNIS AUS KALENDER / MONTAGE ============================= */
@@ -6649,6 +6896,19 @@ function sameSupplier(a, b){
 function invoiceUnreliable(i){
   return ocrGarbageScore(i.rawText||"") >= 3 || !i.datum || !(i.items||[]).length;
 }
+// Wurde diese Rechnung (gleicher Sub + gleiche Rechnungsnr.) schon einmal beanstandet?
+function beanstandetFrueher(parsed, selfId){
+  const nr = cleanRnr(parsed && parsed.rechnungsnr).toLowerCase();
+  if(!nr) return null;
+  return DB.invoices.find(i => i.id !== selfId && i.pruefung && i.pruefung.status === "beanstandet"
+    && sameSupplier(i.lieferant, parsed.lieferant) && cleanRnr(i.rechnungsnr).toLowerCase() === nr) || null;
+}
+function beanWarnHtml(old, neuTotal){
+  const p = DB.projects.find(x=>x.id===old.projectId);
+  const gleich = neuTotal != null && Math.abs((+neuTotal||0) - (+old.total||0)) < 0.01;
+  return `<div class="fd danger" style="margin:8px 0;font-size:13.5px;"><span class="fdi">⚠</span><span><b>Achtung: Rechnung ${escapeHtml(old.rechnungsnr||"")} von ${escapeHtml(old.lieferant||"")} wurde bereits BEANSTANDET</b>${old.pruefung && old.pruefung.at ? ` am ${escapeHtml(String(old.pruefung.at).split(",")[0])}` : ""}${old.pruefung && old.pruefung.by ? ` von ${escapeHtml(nameFromEmail(old.pruefung.by))}` : ""}${old.beanstandungExport ? ` · Beanstandung versendet ${escapeHtml(old.beanstandungExport)}` : ""}.
+    <br>Objekt: ${escapeHtml(p ? p.name : (old.objekt||"–"))} · Betrag damals CHF ${formatCHF(+old.total||0)}${neuTotal!=null ? ` · jetzt CHF ${formatCHF(+neuTotal)}${gleich ? " <b>(gleicher Betrag – NICHT korrigiert!)</b>" : " (geändert)"}` : ""}${old.beanstandungText || (old.pruefung && old.pruefung.kommentar) ? `<br>Beanstandet wegen: <i>${escapeHtml(shortText(old.beanstandungText || old.pruefung.kommentar, 220))}</i>` : ""}</span></div>`;
+}
 function findExistingInvoice(parsed){
   const nr = cleanRnr(parsed.rechnungsnr).toLowerCase();
   const sameSup = DB.invoices.filter(i => sameSupplier(i.lieferant, parsed.lieferant));
@@ -6826,9 +7086,10 @@ function renderPrintCenter(){
       const subsB = {}; list.forEach(i => { const k = i.lieferant || "Unbekannt"; (subsB[k] = subsB[k] || []).push(i); });
       return `<div class="card" style="border-left:4px solid var(--danger);">
         <h2 style="margin-top:0;">📄 Beanstandungen als PDF</h2>
-        <p class="muted" style="font-size:12.5px;">Ein fertiger Brief pro Subunternehmer mit allen beanstandeten Rechnungen, den Prüfpunkten und deiner Bemerkung – zum Senden oder Drucken. Bereits exportierte sind markiert.</p>
+        <p class="muted" style="font-size:12.5px;"><b>Unten in der Liste ankreuzen</b>, welche Beanstandungen ins PDF sollen. Ein fertiger Brief pro Subunternehmer mit allen beanstandeten Rechnungen, den Prüfpunkten und deiner Bemerkung – zum Senden oder Drucken. Bereits exportierte sind markiert.</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="primary" data-beanpdf="offen" ${offen.length ? "" : "disabled"}>📄 Neue Beanstandungen (${offen.length}) als PDF</button>
+          <button class="primary" data-beanpdf="sel" ${printSel.size ? "" : "disabled"}>📄 Markierte (${printSel.size}) als PDF</button>
+          <button data-beanpdf="offen" ${offen.length ? "" : "disabled"}>📄 Neue Beanstandungen (${offen.length}) als PDF</button>
           <button data-beanpdf="alle">📄 Alle ${list.length} als PDF</button>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">${Object.entries(subsB).map(([k, arr]) => `<button class="small" data-beansub="${escapeAttr(k)}">${escapeHtml(k)} (${arr.length})</button>`).join("")}</div>
@@ -6863,7 +7124,7 @@ function renderPrintCenter(){
         <tbody>${list.map(inv=>{
           const p = proj(inv.projectId);
           const orig = hasOriginal(inv);
-          const selectable = printTab==="neu" || orig;
+          const selectable = printTab==="neu" || printTab==="beanstandet" || orig;
           return `<tr>
             <td><input type="checkbox" data-psel="${inv.id}" style="width:auto;" ${printSel.has(inv.id)?"checked":""} ${selectable?"":"disabled"}></td>
             <td>${escapeHtml((toDateSafe(inv.createdAt)||new Date()).toLocaleDateString("de-CH"))}</td>
@@ -6922,7 +7183,7 @@ function renderPrintCenter(){
   mainEl.querySelectorAll("[data-ptab]").forEach(b=>b.addEventListener("click", ()=>{ printTab = b.dataset.ptab; printSel.clear(); printDeselected.clear(); renderPrintCenter(); }));
   const all = document.getElementById("pSelAll");
   if(all){
-    const selectable = list.filter(inv => printTab==="neu" || hasOriginal(inv));
+    const selectable = list.filter(inv => printTab==="neu" || printTab==="beanstandet" || hasOriginal(inv));
     all.checked = selectable.length > 0 && selectable.every(i=>printSel.has(i.id));
     all.addEventListener("change", ()=>{ selectable.forEach(i=>{ if(all.checked){ printSel.add(i.id); printDeselected.delete(i.id); } else { printSel.delete(i.id); printDeselected.add(i.id); } }); renderPrintCenter(); });
   }
@@ -6971,7 +7232,7 @@ function renderPrintCenter(){
     abd.addEventListener("dragleave", ()=> abd.classList.remove("hover"));
     abd.addEventListener("drop", e=>{ e.preventDefault(); abd.classList.remove("hover"); run(e.dataTransfer.files); });
   }
-  mainEl.querySelectorAll("[data-beanpdf]").forEach(b => b.addEventListener("click", ()=> exportBeanstandungen(b.dataset.beanpdf === "offen" ? list.filter(i=>!i.beanstandungExport) : list)));
+  mainEl.querySelectorAll("[data-beanpdf]").forEach(b => b.addEventListener("click", ()=> exportBeanstandungen(b.dataset.beanpdf === "sel" ? list.filter(i=>printSel.has(i.id)) : b.dataset.beanpdf === "offen" ? list.filter(i=>!i.beanstandungExport) : list)));
   mainEl.querySelectorAll("[data-beansub]").forEach(b => b.addEventListener("click", ()=> exportBeanstandungen(list.filter(i => (i.lieferant||"Unbekannt") === b.dataset.beansub), `Beanstandungen_${b.dataset.beansub.replace(/[^\w]+/g,"_")}_${new Date().toISOString().slice(0,10)}.pdf`)));
   const apc = document.getElementById("pApproveClean");
   if(apc) apc.addEventListener("click", async ()=>{
