@@ -494,7 +494,58 @@ function uid(prefix){ return prefix + "_" + Date.now().toString(36) + Math.rando
 /* ============================= AUTH & RECHTE ============================= */
 
 function isAdmin(){ return !!(currentProfile && currentProfile.role === "admin"); }
-function hasPerm(key){ return isAdmin() || !!(currentProfile && currentProfile.permissions && currentProfile.permissions[key]); }
+// Was ein Benutzer SEHEN (Tabs) und TUN (Aktionen) darf
+const PERM_VIEWS = [
+  ["home","🏠 Übersicht"], ["upload","① Hochladen"], ["check","② Prüfen"], ["print","③ Drucken"], ["stempel","🔖 Stempel"],
+  ["projects","🏗️ Aufträge"], ["invoices","🧾 Alle Rechnungen"], ["suppliers","🏢 Subunternehmer"], ["regien","🛠️ Regien & Mehrpreise"],
+  ["messages","💬 Nachrichten"], ["settings","💰 Preise & Einstellungen"],
+];
+const PERM_ACTIONS = [
+  ["pruefen","Rechnungen freigeben / beanstanden", true],
+  ["bearbeiten","Rechnungen & Positionen bearbeiten", true],
+  ["beanstandungPdf","Beanstandungen als PDF erstellen", true],
+  ["regienErfassen","Regien / Mehrpreise erfassen", true],
+  ["buchhaltung","Regien / Mehrpreise als verrechnet markieren (Buchhaltung)", false],
+  ["editPreise","Preise der Subunternehmer bearbeiten", false],
+  ["deleteAuftraege","Aufträge löschen / zusammenführen", false],
+  ["deleteSubunternehmer","Subunternehmer löschen", false],
+  ["deleteAnyRechnung","Beliebige Rechnung löschen", false],
+];
+const PERM_PRESETS = {
+  "Prüfer (Rechnungskontrolle)": { views:["home","upload","check","print","projects","invoices","suppliers","regien","messages","settings"], actions:["pruefen","bearbeiten","beanstandungPdf","regienErfassen"] },
+  "Buchhaltung": { views:["home","regien","invoices","messages"], actions:["buchhaltung","regienErfassen"] },
+  "Bauführer / Regien": { views:["home","regien","projects","stempel","messages"], actions:["regienErfassen"] },
+  "Nur Stempel": { views:["stempel"], actions:[] },
+  "Nur lesen": { views:["home","projects","invoices","suppliers","regien"], actions:[] },
+  "Alles (ohne Löschen)": { views: PERM_VIEWS.map(v=>v[0]), actions:["pruefen","bearbeiten","beanstandungPdf","regienErfassen","buchhaltung","editPreise"] },
+};
+function permsOf(u){ return (u && u.permissions) || {}; }
+function userCan(u, key){
+  if(u && u.role === "admin") return true;
+  const p = permsOf(u);
+  if(p[key] !== undefined) return !!p[key];
+  if(p.nurStempel && !p.views) return false;   // alter "Nur Stempel"-Benutzer: keine weiteren Aktionen
+  const a = PERM_ACTIONS.find(x => x[0] === key);
+  return a ? a[2] : false;
+}
+function userSees(u, view){
+  if(u && u.role === "admin") return true;
+  const p = permsOf(u);
+  if(p.views && typeof p.views === "object") return !!p.views[view];
+  // alte Einstellungen (vor der Rechte-Verwaltung)
+  if(p.nurStempel) return view === "stempel";
+  if(view === "stempel") return !!p.stempeln;
+  if(view === "regien") return userCan(u, "regienErfassen") || userCan(u, "buchhaltung");
+  return true;
+}
+function hasPerm(key){ return isAdmin() || userCan(currentProfile, key); }
+function canSee(view){
+  if(isAdmin()) return true;
+  const base = { projectDetail:"projects", supplierDetail:"suppliers", subPrices:"settings" }[view] || view;
+  if(base === "admin") return false;
+  return userSees(currentProfile, base);
+}
+function firstVisibleView(){ const v = PERM_VIEWS.map(x=>x[0]).find(canSee); return v || "home"; }
 function isApproved(){ return isAdmin() || !!(currentProfile && currentProfile.approved === true && currentUser && String(currentUser.email||"").toLowerCase().endsWith("@pe-fabrikation.ch")); }
 
 function toDateSafe(v){
@@ -939,7 +990,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 02.12.2026 b · Grössere Fenster</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 02.12.2026 c · Rechte-Verwaltung</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -1929,11 +1980,18 @@ const mainEl = document.getElementById("main");
 let lastRenderedView = null;
 let pendingSnapshotRender = false;
 
-function onlyStempel(){ return !isAdmin() && hasPerm("nurStempel"); }
+function onlyStempel(){ return !isAdmin() && PERM_VIEWS.every(v => v[0] === "stempel" ? canSee("stempel") : !canSee(v[0])); }
 function applyStempelNav(){
-  const b = document.getElementById("navStempel");
-  if(b) b.style.display = (hasPerm("stempeln") || hasPerm("nurStempel")) ? "" : "none";
-  if(onlyStempel()) document.querySelectorAll(".navbtn").forEach(x => { if(x.dataset.view !== "stempel") x.style.display = "none"; });
+  if(!currentUser) return;
+  document.querySelectorAll(".navbtn").forEach(x => {
+    const v = x.dataset.view; if(!v || v === "admin") return;
+    x.style.display = canSee(v) ? "" : "none";
+  });
+  document.querySelectorAll(".navsec").forEach(sec => {
+    let n = sec.nextElementSibling, any = false;
+    while(n && !n.classList.contains("navsec")){ if(n.classList.contains("navbtn") && n.style.display !== "none" && n.id !== "navAdmin") any = true; n = n.nextElementSibling; }
+    sec.style.display = any || (sec.nextElementSibling && sec.nextElementSibling.id === "navAdmin") ? "" : "none";
+  });
 }
 function updateBadges(){
   applyStempelNav();
@@ -1957,7 +2015,7 @@ function updateBadges(){
 }
 
 function render(){
-  if(currentUser && onlyStempel() && currentView !== "stempel") currentView = "stempel";
+  if(currentUser && currentProfile && !canSee(currentView) && currentView !== "admin") currentView = firstVisibleView();
   pendingSnapshotRender = false;
   updateBadges();
   if(currentView!=="check" && currentView!=="print" && printTab==="neu") printTab = "bereit";
@@ -3385,6 +3443,7 @@ function renderInvoiceEditPanel(panel, invoiceId){
   });
   renderItemsTable(itemsSlot, getInv, refresh);
   refresh();
+  if(!hasPerm("bearbeiten")) panel.querySelectorAll("[data-ef],[data-efproj],[data-reparse],[data-takenr]").forEach(x => { x.disabled = true; });
 }
 
 let invFilter = "alle";
@@ -3471,6 +3530,61 @@ function renderInvoices(){
   });
 }
 
+function permSummary(u){
+  if(u.role === "admin") return "Alles (Admin)";
+  const v = PERM_VIEWS.filter(x => userSees(u, x[0])).length;
+  const a = PERM_ACTIONS.filter(x => userCan(u, x[0])).length;
+  return `${v}/${PERM_VIEWS.length} Ansichten · ${a}/${PERM_ACTIONS.length} Aktionen`;
+}
+function permPresetOf(u){
+  const vs = PERM_VIEWS.filter(x => userSees(u, x[0])).map(x=>x[0]).sort().join(",");
+  const as = PERM_ACTIONS.filter(x => userCan(u, x[0])).map(x=>x[0]).sort().join(",");
+  return Object.keys(PERM_PRESETS).find(k => PERM_PRESETS[k].views.slice().sort().join(",") === vs && PERM_PRESETS[k].actions.slice().sort().join(",") === as) || "";
+}
+function permsFromSelection(views, actions, old){
+  const p = { ...DEFAULT_PERMISSIONS, ...(old||{}) };
+  p.views = Object.fromEntries(PERM_VIEWS.map(v => [v[0], views.includes(v[0])]));
+  PERM_ACTIONS.forEach(a => { p[a[0]] = actions.includes(a[0]); });
+  p.stempeln = views.includes("stempel");
+  p.nurStempel = views.length === 1 && views[0] === "stempel";
+  return p;
+}
+async function savePerms(uid, views, actions){
+  const u = allUsers.find(x=>x.id===uid);
+  const permissions = permsFromSelection(views, actions, u && u.permissions);
+  try{ await window.fb.updateDoc("users", uid, { permissions }); if(u) u.permissions = permissions; toast("Rechte gespeichert."); }
+  catch(err){ showDbError("users", err); }
+}
+function openPermEditor(uid){
+  const u = allUsers.find(x=>x.id===uid); if(!u) return;
+  const box = (grp, key, label, on, hint) => `<label style="display:flex;gap:8px;align-items:flex-start;padding:7px 8px;border-radius:6px;cursor:pointer;" class="permrow">
+      <input type="checkbox" data-pg="${grp}" value="${key}" ${on ? "checked" : ""} style="width:auto;margin-top:2px;"><span>${escapeHtml(label)}${hint ? `<div class="muted" style="font-size:11.5px;">${escapeHtml(hint)}</div>` : ""}</span></label>`;
+  showModal(`<h2 style="margin-top:0;">⚙️ Rechte für ${escapeHtml(u.anzeigename || u.email)}</h2>
+    <div class="muted" style="font-size:12.5px;margin-bottom:10px;">Vorlage wählen und danach beliebig anpassen. Admins haben immer alle Rechte.</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">${Object.keys(PERM_PRESETS).map(k => `<button class="small" data-preset="${escapeAttr(k)}" type="button">${escapeHtml(k)}</button>`).join("")}</div>
+    <div class="row" style="gap:18px;flex-wrap:wrap;align-items:flex-start;">
+      <div class="card" style="flex:1;min-width:300px;margin:0;">
+        <div style="display:flex;justify-content:space-between;align-items:center;"><b>👁 Sehen – welche Tabs</b><span><button class="small" data-all="v" type="button">alle</button> <button class="small" data-none="v" type="button">keine</button></span></div>
+        ${PERM_VIEWS.map(v => box("v", v[0], v[1], userSees(u, v[0]))).join("")}
+      </div>
+      <div class="card" style="flex:1;min-width:320px;margin:0;">
+        <div style="display:flex;justify-content:space-between;align-items:center;"><b>✋ Tun – welche Aktionen</b><span><button class="small" data-all="a" type="button">alle</button> <button class="small" data-none="a" type="button">keine</button></span></div>
+        ${PERM_ACTIONS.map(a => box("a", a[0], a[1], userCan(u, a[0]))).join("")}
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;"><button id="pmCancel" type="button">Abbrechen</button><button class="primary" id="pmSave" type="button">💾 Speichern</button></div>`, "wide");
+  const set = (grp, keys) => document.querySelectorAll(`[data-pg="${grp}"]`).forEach(cb => { cb.checked = keys === true ? true : keys === false ? false : keys.includes(cb.value); });
+  document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", ()=>{ const p = PERM_PRESETS[b.dataset.preset]; set("v", p.views); set("a", p.actions); }));
+  document.querySelectorAll("[data-all]").forEach(b => b.addEventListener("click", ()=> set(b.dataset.all, true)));
+  document.querySelectorAll("[data-none]").forEach(b => b.addEventListener("click", ()=> set(b.dataset.none, false)));
+  document.getElementById("pmCancel").addEventListener("click", closeModal);
+  document.getElementById("pmSave").addEventListener("click", async ()=>{
+    const views = [...document.querySelectorAll('[data-pg="v"]:checked')].map(x=>x.value);
+    const actions = [...document.querySelectorAll('[data-pg="a"]:checked')].map(x=>x.value);
+    if(!views.length){ toast("Mindestens eine Ansicht auswählen."); return; }
+    await savePerms(uid, views, actions); closeModal(); renderAdmin();
+  });
+}
 function renderAdmin(){
   if(!isAdmin()){
     mainEl.innerHTML = `<h1>Benutzerverwaltung</h1><div class="empty">Nur für Admins zugänglich.</div>`;
@@ -3479,10 +3593,10 @@ function renderAdmin(){
   const pendingCount = allUsers.filter(u=>u.role!=="admin" && !u.approved && isFirmenMail(u.email)).length;
   mainEl.innerHTML = `
     <h1>Benutzerverwaltung</h1>
-    <p class="subtitle">${allUsers.length} Benutzer registriert${pendingCount>0 ? ` — <b style="color:var(--danger)">${pendingCount} warten auf Freischaltung</b>` : ""}.</p>
+    <p class="subtitle">${allUsers.length} Benutzer registriert${pendingCount>0 ? ` — <b style="color:var(--danger)">${pendingCount} warten auf Freischaltung</b>` : ""}. Pro Person einstellen, <b>was sie sieht</b> (Tabs) und <b>was sie tun darf</b> (Aktionen).</p>
     <div class="card">
       <table>
-        <thead><tr><th>E-Mail</th><th>Status</th><th>Rolle</th><th>Aufträge löschen</th><th>Subunternehmer löschen</th><th>Beliebige Rechnung löschen</th><th>Preise bearbeiten</th><th title="Darf im Tab „Stempel“ eigene Dokumente abstempeln">Stempeln</th><th title="Sieht nur den Tab „Stempel“ (keine Rechnungsprüfung)">Nur Stempel</th><th title="Darf Regien/Mehrpreise als verrechnet (erledigt) markieren">Buchhaltung</th><th title="Erscheinen im Stempel bei Mat.preis">Initialen</th><th title="Wird in Briefen, E-Mails und Nachrichten verwendet">Name</th></tr></thead>
+        <thead><tr><th>E-Mail</th><th>Status</th><th>Rolle</th><th>Vorlage</th><th>Rechte</th><th title="Erscheinen im Stempel bei Mat.preis">Initialen</th><th title="Wird in Briefen, E-Mails und Nachrichten verwendet">Name</th></tr></thead>
         <tbody>
           ${allUsers.map(u=>`
             <tr data-uid="${u.id}" class="${u.role!=="admin" && !u.approved ? "needs-review" : ""}">
@@ -3503,21 +3617,16 @@ function renderAdmin(){
                   <option value="admin" ${u.role==="admin"?"selected":""}>Admin</option>
                 </select>
               </td>
-              <td><input type="checkbox" data-perm="deleteAuftraege" ${u.permissions?.deleteAuftraege?"checked":""} ${u.role==="admin"?"disabled":""}></td>
-              <td><input type="checkbox" data-perm="deleteSubunternehmer" ${u.permissions?.deleteSubunternehmer?"checked":""} ${u.role==="admin"?"disabled":""}></td>
-              <td><input type="checkbox" data-perm="deleteAnyRechnung" ${u.permissions?.deleteAnyRechnung?"checked":""} ${u.role==="admin"?"disabled":""}></td>
-              <td><input type="checkbox" data-perm="editPreise" ${u.permissions?.editPreise?"checked":""} ${u.role==="admin"?"disabled":""}></td>
-              <td><input type="checkbox" data-perm="stempeln" ${u.permissions?.stempeln||u.role==="admin"?"checked":""} ${u.role==="admin"?"disabled":""}></td>
-              <td><input type="checkbox" data-perm="nurStempel" ${u.permissions?.nurStempel?"checked":""} ${u.role==="admin"?"disabled":""}></td>
-              <td><input type="checkbox" data-perm="buchhaltung" ${u.permissions?.buchhaltung||u.role==="admin"?"checked":""} ${u.role==="admin"?"disabled":""}></td>
+              <td>${u.role==="admin" ? `<span class="muted">—</span>` : `<select data-presetsel style="min-width:190px;"><option value="">${permPresetOf(u) ? "" : "Individuell"}</option>${Object.keys(PERM_PRESETS).map(k=>`<option ${permPresetOf(u)===k?"selected":""}>${escapeHtml(k)}</option>`).join("")}</select>`}</td>
+              <td style="white-space:nowrap;">${u.role==="admin" ? `<span class="muted">Alles (Admin)</span>` : `<button class="small" data-permedit="${u.id}">⚙️ Rechte</button> <span class="muted" style="font-size:12px;">${escapeHtml(permSummary(u))}</span>`}</td>
               <td><input type="text" data-initialen="${u.id}" value="${escapeAttr(u.initialen||"")}" placeholder="${escapeAttr(defaultInitials(u.email))}" maxlength="5" style="width:70px;text-transform:uppercase;"></td>
               <td><input type="text" data-anzeigename="${u.id}" value="${escapeAttr(u.anzeigename||"")}" placeholder="z.B. Ajdin Slijepcevic" style="width:180px;"></td>
             </tr>
           `).join("")}
         </tbody>
       </table>
-      <p class="subtitle" style="margin-top:14px;"><b>Initialen</b> erscheinen beim Drucken im Stempel in der Zeile „Mat.preis“ (Freigabe-Datum + Initialen der Person, die freigegeben hat). Leer = Vorschlag aus der E-Mail-Adresse (grau).</p>
-      <p class="subtitle" style="margin-top:6px;">Nur Adressen @pe-fabrikation.ch können freigeschaltet werden, alle anderen sind automatisch gesperrt. Neu registrierte Mitarbeiter sind gesperrt, bis du sie hier freischaltest. Admins haben automatisch alle Rechte. Freigeschaltete Mitarbeiter dürfen ohne zusätzliche Häkchen nur ihre eigenen Rechnungen der letzten 5 Stunden löschen.</p>
+      <p class="subtitle" style="margin-top:14px;"><b>Vorlage</b> setzt die Rechte mit einem Klick; mit <b>⚙️ Rechte</b> kannst du jeden Tab und jede Aktion einzeln ein- und ausschalten. <b>Initialen</b> erscheinen beim Drucken im Stempel bei „Mat.preis“.</p>
+      <p class="subtitle" style="margin-top:6px;">Nur Adressen @pe-fabrikation.ch können freigeschaltet werden, alle anderen sind automatisch gesperrt. Neu registrierte Mitarbeiter sind gesperrt, bis du sie hier freischaltest. Admins haben automatisch alle Rechte.</p>
     </div>
   `;
   mainEl.querySelectorAll("[data-anzeigename]").forEach(inp=>{
@@ -3545,6 +3654,7 @@ function renderAdmin(){
       toast(next ? "Benutzer freigeschaltet." : "Benutzer gesperrt.");
     });
   });
+  mainEl.querySelectorAll("[data-permedit]").forEach(b => b.addEventListener("click", ()=> openPermEditor(b.dataset.permedit)));
   mainEl.querySelectorAll("tr[data-uid]").forEach(row=>{
     const targetUid = row.dataset.uid;
     row.querySelector("[data-role]").addEventListener("change", async (e)=>{
@@ -3552,16 +3662,10 @@ function renderAdmin(){
       await window.fb.updateDoc("users", targetUid, { role });
       toast("Rolle aktualisiert.");
     });
-    const sc = row.querySelector("[data-stempelcfg]");
-    if(sc) sc.addEventListener("click", ()=> openStempelConfig(targetUid));
-    row.querySelectorAll("[data-perm]").forEach(cb=>{
-      cb.addEventListener("change", async ()=>{
-        const key = cb.dataset.perm;
-        const u = allUsers.find(x=>x.id===targetUid);
-        const permissions = { ...DEFAULT_PERMISSIONS, ...(u?.permissions||{}), [key]: cb.checked };
-        await window.fb.updateDoc("users", targetUid, { permissions });
-        toast("Rechte aktualisiert.");
-      });
+    const ps = row.querySelector("[data-presetsel]");
+    if(ps) ps.addEventListener("change", async ()=>{
+      const p = PERM_PRESETS[ps.value]; if(!p) return;
+      await savePerms(targetUid, p.views, p.actions); renderAdmin();
     });
   });
 }
@@ -4506,7 +4610,9 @@ function renderRegien(){
   addSearchBox(document.getElementById("searchSlot"), "Suchen: Kunde, Baustelle, Auftragsnr., Text …", q => { REG.q = q; regFilterRows(); });
   const sb = document.querySelector("#searchSlot input"); if(sb && REG.q){ sb.value = REG.q; regFilterRows(); }
   mainEl.querySelectorAll("[data-rf]").forEach(b => b.addEventListener("click", ()=>{ REG.filter = b.dataset.rf; renderRegien(); }));
-  document.getElementById("regNew").addEventListener("click", ()=> openRegieEditor(null));
+  const rn = document.getElementById("regNew");
+  if(!hasPerm("regienErfassen")){ rn.style.display = "none"; mainEl.querySelectorAll("[data-regfrominv]").forEach(b => b.disabled = true); }
+  rn.addEventListener("click", ()=> openRegieEditor(null));
   mainEl.querySelectorAll("[data-regopen]").forEach(tr => tr.addEventListener("click", e => { if(e.target.closest("button")) return; const r = DB.regien.find(x=>x.id===tr.dataset.regopen); if(r) openRegieEditor(r); }));
   mainEl.querySelectorAll("[data-regdone]").forEach(b => b.addEventListener("click", ()=> markRegieVerrechnet(DB.regien.find(r=>r.id===b.dataset.regdone))));
   mainEl.querySelectorAll("[data-regfrominv]").forEach(b => b.addEventListener("click", ()=> openRegieEditor(null, DB.invoices.find(i=>i.id===b.dataset.regfrominv))));
@@ -4572,7 +4678,7 @@ function openRegieEditor(r0, fromInv, state){
     r.positionen = (fromInv.items||[]).map(it => ({ text: posText(it), menge: num(it.menge), einheit: it.einheit || "", ep: num(it.ep) != null ? num(it.ep) : (num(it.menge) ? roundNum((num(it.preis)||0) / num(it.menge)) : num(it.preis)), betrag: null }));
     r.invoiceIds = [fromInv.id];
   }
-  const ro = r.status === "verrechnet" && !hasPerm("buchhaltung");
+  const ro = (r.status === "verrechnet" && !hasPerm("buchhaltung")) || !(hasPerm("regienErfassen") || hasPerm("buchhaltung"));
   const st = REG_STATUS[r.status||"offen"] || REG_STATUS.offen;
   showModal(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
       <h2 style="margin:0;">🛠️ ${neu ? "Neue Regie / Mehrpreis" : escapeHtml(r.nr)}</h2>
@@ -5226,6 +5332,8 @@ function renderPruefPanel(el, getInv){
   if(bt) bt.addEventListener("change", async ()=>{ const i = getInv(); if(!i) return; i.beanstandungText = bt.value; try{ await window.fb.setDocMerge("invoices", i.id, { beanstandungText: bt.value }); toast("Beanstandungstext gespeichert."); }catch(err){ showSaveError(err); } });
   const bf = el.querySelector("[data-beanfill]");
   if(bf && bt) bf.addEventListener("click", async ()=>{ const i = getInv(); if(!i) return; const auto = beanPunkte(i).map(x => "– " + x).join("\n"); bt.value = (bt.value ? bt.value.replace(/\s+$/,"") + "\n" : "") + auto; bt.dispatchEvent(new Event("change")); });
+  if(!hasPerm("pruefen")) el.querySelectorAll("[data-ps],[data-wvall],[data-ohneab]").forEach(b => { b.disabled = true; b.title = "Keine Berechtigung (Freigeben/Beanstanden)"; });
+  if(!hasPerm("beanstandungPdf")) el.querySelectorAll("[data-beanone]").forEach(b => b.remove());
   const kom = el.querySelector("[data-pk]");
   kom.addEventListener("change", ()=>{
     const i = getInv(); if(!i) return;
@@ -5342,6 +5450,7 @@ function renderItemsTable(container, getInv, onChange){
         commit(true);
       });
     });
+    if(!hasPerm("bearbeiten")) container.querySelectorAll("input,select,button").forEach(x => { x.disabled = true; });
     container.querySelector("[data-additem]").addEventListener("click", ()=>{
       const i = getInv(); if(!i) return;
       i.items.push({ id:uid("it"), category:"Sonstiges", label:"", menge:null, einheit:"Stk", preis:null, ep:null });
@@ -6680,7 +6789,7 @@ async function stpExport(docs){
 }
 function stpDownload(bytes, name){ downloadBlob(new Blob([bytes], { type:"application/pdf" }), name); }
 function renderStempel(){
-  if(!(hasPerm("stempeln") || hasPerm("nurStempel"))){ mainEl.innerHTML = `<h1>🔖 Stempel</h1><div class="empty">Keine Berechtigung – bitte beim Admin freischalten lassen.</div>`; return; }
+  if(!canSee("stempel")){ mainEl.innerHTML = `<h1>🔖 Stempel</h1><div class="empty">Keine Berechtigung – bitte beim Admin freischalten lassen.</div>`; return; }
   const cfg = myStempelCfg();
   if(!STP.datum) STP.datum = new Date().toISOString().slice(0,10);
   mainEl.innerHTML = `
@@ -7237,6 +7346,8 @@ function renderPrintCenter(){
     abd.addEventListener("dragleave", ()=> abd.classList.remove("hover"));
     abd.addEventListener("drop", e=>{ e.preventDefault(); abd.classList.remove("hover"); run(e.dataTransfer.files); });
   }
+  if(!hasPerm("beanstandungPdf")) mainEl.querySelectorAll("[data-beanpdf],[data-beansub],#goBeanPdf").forEach(b => { b.disabled = true; b.title = "Keine Berechtigung"; });
+  if(!hasPerm("pruefen")) ["pApprove","pApproveClean"].forEach(id => { const b = document.getElementById(id); if(b){ b.disabled = true; b.title = "Keine Berechtigung (Freigeben)"; } });
   mainEl.querySelectorAll("[data-beanpdf]").forEach(b => b.addEventListener("click", ()=> exportBeanstandungen(b.dataset.beanpdf === "sel" ? list.filter(i=>printSel.has(i.id)) : b.dataset.beanpdf === "offen" ? list.filter(i=>!i.beanstandungExport) : list)));
   mainEl.querySelectorAll("[data-beansub]").forEach(b => b.addEventListener("click", ()=> exportBeanstandungen(list.filter(i => (i.lieferant||"Unbekannt") === b.dataset.beansub), `Beanstandungen_${b.dataset.beansub.replace(/[^\w]+/g,"_")}_${new Date().toISOString().slice(0,10)}.pdf`)));
   const apc = document.getElementById("pApproveClean");
