@@ -592,6 +592,7 @@ function startDataListeners(){
     setTimeout(fillMissingHouses, 1500);
     setTimeout(cleanupEmptyProjects, 2500);
     setTimeout(autoReparseBroken, 3500);
+    setTimeout(repairRechnungsnummern, 3000);
     setTimeout(()=>loadExtern(), 1200);   // Kalender gleich beim Start laden (fuer Auftragsnummern)
     setTimeout(kalBackfill, 4500);
     renderFromSnapshot();
@@ -709,6 +710,26 @@ async function removeProjectIfEmpty(projectId){
   catch(e){ /* keine Berechtigung -> Objekt bleibt, erzeugt aber keine Meldungen mehr */ }
 }
 let emptyCleanupDone = false;
+let rnrRepairDone = false;
+async function repairRechnungsnummern(){
+  if(rnrRepairDone) return; rnrRepairDone = true;
+  let n = 0;
+  for(const inv of DB.invoices){
+    const raw = String(inv.rawText || ""); if(!raw) continue;
+    const richtig = findRechnungsnr(raw, inv.lieferant);
+    if(!richtig || cleanRnr(richtig).toLowerCase() === cleanRnr(inv.rechnungsnr).toLowerCase()) continue;
+    // nur korrigieren, wenn die gespeicherte Nummer sicher falsch ist (Auftrags-/AB-Nr. oder kommt im Text gar nicht vor)
+    const alt = cleanRnr(inv.rechnungsnr);
+    const altFalsch = !alt || extNums(alt).length > 0 || !raw.replace(/\s+/g,"").includes(alt.replace(/\s+/g,""));
+    if(!altFalsch) continue;
+    const upd = { rechnungsnr: richtig, rechnungsnrKorrigiert: `${alt || "leer"} → ${richtig} (${new Date().toLocaleDateString("de-CH")})` };
+    Object.assign(inv, upd); n++;
+    try{ await window.fb.setDocMerge("invoices", inv.id, upd); }catch(e){}
+  }
+  const doppelt = DB.invoices.filter(i => !i.doppelOk && doppelteVon(i).some(o => cleanRnr(o.rechnungsnr).toLowerCase() === cleanRnr(i.rechnungsnr).toLowerCase())).length;
+  const a = auditInvoices(); const nd = a.doppeltNr.length + a.doppeltBetrag.length;
+  if(n || nd) toast(`🔍 Kontrolle: ${n ? n + " Rechnungsnummer(n) korrigiert · " : ""}${nd} mögliche Doppelrechnung(en) – „Alle Rechnungen → 🔍 kontrollieren“`);
+}
 async function fixFallbackProjects(){
   const re = /^.+\s–\s(?:\d{1,2}\.\d{1,2}\.\d{4}|Auftrag\b.*)$/;
   // falsche Rechnungsnummern (PLZ wie "8572") korrigieren, Positionen nachlesen
@@ -990,7 +1011,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 02.12.2026 c · Rechte-Verwaltung</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 03.12.2026 b · Kontrolle aller Rechnungen</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -1845,6 +1866,7 @@ function rnrCandidates(text, lieferant){
   lines.forEach((l, i)=>{
     if(!/\brechnung(s?\s*[-.]?\s*(nr|nummer))?\b/i.test(l) || !lines[i+1]) return;
     if(new RegExp("rechnung\\S*\\s*[-.:#]?\\s*(?:nr|nummer)?\\.?\\s*[:#]?\\s*\\d","i").test(l)) return; // Nummer steht schon in derselben Zeile
+    if(new RegExp("rechnung\\S*\\s*[-.:#]?\\s*(?:nr|nummer)?\\.?\\s*[:#]?\\s*[A-Z]{1,4}-?\\d{3,}","i").test(l)) return; // "Rechnung RE-00446"
     const heads = l.split(/\s{2,}|\s(?=[A-ZÄÖÜ])/);
     const raw = lines[i+1].split(/\s+/);
     const hi = heads.findIndex(h=>/rechnung/i.test(h));
@@ -1873,12 +1895,12 @@ function findAuftragsNr(text){
 function findRechnungsnr(text, lieferant){
   const c = rnrCandidates(text, lieferant);
   if(!c.length) return "";
-  if(c[0].how === "gelernt") return c[0].v;
-  // Nummer, die beim selben Sub schon auf einer ANDEREN Rechnung (anderes Objekt) vorkommt, ist meist eine Kunden-/Referenznummer
-  const lief = String(lieferant||"").toLowerCase();
-  const usedElsewhere = v => (DB.invoices||[]).some(o => String(o.lieferant||"").toLowerCase()===lief && String(o.rechnungsnr||"").toLowerCase()===v.toLowerCase());
-  const fresh = c.find(x => !usedElsewhere(x.v));
-  return (fresh || c[0]).v;
+  const STRONG = ["gelernt", "Rechnung Nr.", "Rechnung", "Beleg", "Nummer"];
+  const strong = c.find(x => STRONG.includes(x.how));
+  if(strong) return strong.v;
+  // schwache Kandidaten: nie eine unserer Auftrags-/AB-Nummern
+  const weak = c.find(x => !extNums(x.v).length);
+  return weak ? weak.v : "";
 }
 
 // Korrigiert der Benutzer eine Rechnungsnr., merkt sich das Tool, wo sie bei diesem Sub steht
@@ -2226,6 +2248,11 @@ async function handleFiles(fileList){
         parsed._rawText = g.allText;
         parsed._ocrUsed = g.sources.includes("ocr");
         parsed._getPdfId = getPdfId;
+        { const dd = doppelteVon({ ...parsed, id: "__neu", projectId: (findMatchingProject(parsed)||{}).id });
+          if(dd.length){
+            statusEl.insertAdjacentHTML("beforeend", `<div class="fd danger" style="margin:8px 0;font-size:13.5px;"><span class="fdi">⚠</span><span><b>Mögliche DOPPELRECHNUNG</b> – ${escapeHtml(parsed.lieferant||"")} ${escapeHtml(parsed.rechnungsnr||"")} · CHF ${formatCHF(+parsed.total||0)}. Gleicher Betrag bereits erfasst: ${dd.map(o => `<b>${escapeHtml(o.rechnungsnr||"ohne Nr.")}</b> vom ${escapeHtml(o.datum||"?")}`).join(", ")}.</span></div>`);
+            toast("⚠ Mögliche Doppelrechnung – bitte prüfen!");
+          } }
         { const alt = beanstandetFrueher(parsed);
           if(alt){ statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(alt, parsed.total)); toast(`⚠ ${alt.rechnungsnr}: wurde bereits beanstandet!`); } }
         await appendReviewCard(parsed);
@@ -2569,7 +2596,7 @@ function renderSupplierDetail(name){
             return `<tr class="${invoiceNeedsReview(inv)?'needs-review':''}">
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.datum||"—")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${p?escapeHtml(p.name):'<span class="muted">gelöschter Auftrag</span>'}</td>
-              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
+              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${!inv.doppelOk && doppelteVon(inv).length ? ` <span class="pill danger" title="${escapeAttr(doppelteVon(inv).map(o=>(o.rechnungsnr||"ohne Nr.")+" vom "+(o.datum||"?")).join(", "))}">⚠ doppelt?</span>` : ""}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${invoiceNeedsReview(inv) ? `<span class="pill warn">⚠ Prüfen</span> ` : ""}${inv.items.map(it=>`<span class="tag">${escapeHtml(it.category)}: ${it.menge??"?"} ${escapeHtml(it.einheit||"")}</span>`).join(" ")}</td>
               <td>${findingsPill(inv)}</td>
               <td><button class="small danger" data-delinv2="${inv.id}" ${canDeleteInvoice(inv)?"":"disabled title='Nur eigene Rechnungen innerhalb von 5 Stunden, sonst Admin'"}>Löschen</button></td>
@@ -3454,19 +3481,24 @@ function renderInvoices(){
   }
   const keyOf = {}; DB.invoices.forEach(i => keyOf[i.id] = invStatusKey(i));
   const dnum = s => { const d = parseDateCH(s); return d ? d.getTime() : 0; };
-  const cnt = k => k==="abkl" ? DB.invoices.filter(abklOffen).length : DB.invoices.filter(i=>keyOf[i.id]===k).length;
+  const isDop = i => !i.doppelOk && doppelteVon(i).length > 0;
+  const cnt = k => k==="doppelt" ? DB.invoices.filter(isDop).length : k==="abkl" ? DB.invoices.filter(abklOffen).length : DB.invoices.filter(i=>keyOf[i.id]===k).length;
   loadExtern();
   const sorted = DB.invoices.slice()
-    .filter(i => invFilter==="alle" || (invFilter==="abkl" ? abklOffen(i) : keyOf[i.id]===invFilter))
+    .filter(i => invFilter==="alle" || (invFilter==="doppelt" ? isDop(i) : invFilter==="abkl" ? abklOffen(i) : keyOf[i.id]===invFilter))
     .sort((a,b)=> ((abklOffen(b)?1:0) - (abklOffen(a)?1:0)) || (INV_STATUS_ORDER[keyOf[a.id]] - INV_STATUS_ORDER[keyOf[b.id]]) || (dnum(b.datum) - dnum(a.datum)));
   const chip = (k, label, cls) => `<button class="tab ${invFilter===k?"active":""}" data-invf="${k}">${label} <span class="${cls||"muted"}" style="margin-left:4px;">${k==="alle" ? DB.invoices.length : cnt(k)}</span></button>`;
   mainEl.innerHTML = `
     <h1>Alle Rechnungen</h1>
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
       <p class="subtitle" style="margin:0;">${DB.invoices.length} Rechnung(en) über alle Aufträge. Auffällige Rechnungen stehen zuoberst.</p>
-      <button class="primary" id="mergeAnalyse">🔗 Aufträge analysieren &amp; zusammenführen</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="primary" id="invAudit" style="background:var(--danger);border-color:var(--danger);">🔍 Alle Rechnungen kontrollieren (Doppelte &amp; Nummern)</button>
+        <button class="primary" id="mergeAnalyse">🔗 Aufträge analysieren &amp; zusammenführen</button>
+      </div>
     </div>
     <div class="tabs">
+      ${chip("doppelt","⚠ Doppelt")}
       ${chip("abkl","📌 Abklärung offen")}
       ${chip("alle","Alle")}
       ${chip("fehler","✗ Fehler – noch offen")}
@@ -3487,7 +3519,7 @@ function renderInvoices(){
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.datum||"—")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.lieferant||"—")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${p?escapeHtml(p.name):'<span class="muted">gelöschter Auftrag</span>'}${inv.haus?` <span class="hchip ok">${escapeHtml(inv.haus)}</span>`:""}${extLine(extFor(inv, p), true)}</td>
-              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
+              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${!inv.doppelOk && doppelteVon(inv).length ? ` <span class="pill danger" title="${escapeAttr(doppelteVon(inv).map(o=>(o.rechnungsnr||"ohne Nr.")+" vom "+(o.datum||"?")).join(", "))}">⚠ doppelt?</span>` : ""}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${invoiceNeedsReview(inv) ? `<span class="pill warn">⚠ Prüfen</span> ` : ""}${inv.items.map(it=>`<span class="tag">${escapeHtml(it.category)}: ${it.menge??"?"} ${escapeHtml(it.einheit||"")}</span>`).join(" ")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}" data-openinv="${inv.id}">${findingsPill(inv)}</td>
               <td style="font-size:11.5px;" class="muted" title="${escapeAttr((inv.verlauf||[]).slice(-1).map(e=>e.was).join(""))}">${inv.geaendertAm ? `${escapeHtml(inv.geaendertName || nameFromEmail(inv.geaendertVon))}<br>${escapeHtml(String(inv.geaendertAm).replace(/,\s*/, " "))}` : "–"}</td>
@@ -3500,6 +3532,7 @@ function renderInvoices(){
   `;
   mainEl.querySelectorAll("[data-invf]").forEach(b=>b.addEventListener("click", ()=>{ invFilter = b.dataset.invf; renderInvoices(); }));
   document.getElementById("mergeAnalyse").addEventListener("click", ()=>{ loadExtern(); openMergeAnalysis(); });
+  document.getElementById("invAudit").addEventListener("click", openInvoiceAudit);
   mainEl.querySelectorAll("[data-abkl]").forEach(b=>b.addEventListener("click", async e=>{ e.stopPropagation(); const i = DB.invoices.find(x=>x.id===b.dataset.abkl); if(i && await toggleAbklaerung(i)) renderInvoices(); }));
   addSearchBox(document.getElementById("searchSlot"), "Rechnungen suchen…", (q)=>{
     document.querySelectorAll("#invTableBody tr").forEach(el=>{
@@ -4236,6 +4269,8 @@ function checkInvoice(inv){
   }
   if(abklOffen(inv)) f.push({ level:"warn", text:`📌 Abklärung offen: ${inv.abklaerung.notiz || "–"} (${inv.abklaerung.von || ""})` });
   const ohneAB = invOhneAB(inv);
+  { const dd = inv.doppelOk ? [] : doppelteVon(inv);
+    dd.forEach(o => f.push({ level:"danger", code:"doppelt", text:`⚠ MÖGLICHE DOPPELRECHNUNG: ${o.lieferant||""} ${o.rechnungsnr||"(ohne Nr.)"} vom ${o.datum||"?"} · CHF ${fmt(+o.total||0)}${o.projectId === inv.projectId ? " · gleicher Auftrag" : ""}${o.pruefung && o.pruefung.status ? " · " + ({ok:"freigegeben",beanstandet:"beanstandet",offen:"offen"}[o.pruefung.status]||o.pruefung.status) : ""}${o.gedrucktAm ? " · gedruckt" : ""}.` })); }
   { const alt = beanstandetFrueher(inv, inv.id);
     if(alt) f.push({ level:"danger", text:`Diese Rechnungsnr. wurde bereits beanstandet${alt.pruefung && alt.pruefung.at ? " am " + String(alt.pruefung.at).split(",")[0] : ""} (Betrag damals CHF ${fmt(+alt.total||0)}${Math.abs((+alt.total||0) - (+inv.total||0)) < 0.01 ? " – GLEICHER Betrag, nicht korrigiert" : ""})${alt.beanstandungText ? ": " + shortText(alt.beanstandungText, 120) : ""}.` }); }
   (inv.duplikatVersuche||[]).forEach(d => f.push({ level: (inv.pruefung && inv.pruefung.status === "beanstandet") ? "danger" : "info", text:`Diese Rechnung wurde am ${d.am} erneut zugestellt (${d.datei||"Datei"}) – nicht doppelt gespeichert.` }));
@@ -5323,6 +5358,7 @@ function renderPruefPanel(el, getInv){
           ${inv.pruefung && inv.pruefung.status==="beanstandet" ? `<button class="small" data-beanone>📄 Als PDF</button>` : ""}
           ${(inv.duplikatVersuche||[]).length ? dupButtonsHtml(inv.id) : ""}
           <button class="small ${invWv(inv) ? "st-bad" : ""}" data-wvall title="Diese Rechnung an den Kunden weiter verrechnen – roter Vermerk beim Stempel">${invWv(inv) ? "↗ WIRD WEITER VERRECHNET ✕" : "↗ Weiter verrechnen"}</button>
+          ${!inv.doppelOk && doppelteVon(inv).length ? `<button class="small" data-doppelok title="Beide Rechnungen sind korrekt (z.B. Teilrechnungen mit gleichem Betrag)">✓ Ist keine Doppelrechnung</button>` : ""}
           <button class="small ${abklOffen(inv) ? "st-warn" : ""}" data-abklp>${abklOffen(inv) ? "📌 Abklärung erledigt" : "📌 Zur Abklärung markieren"}</button>
           <button class="small ${inv.ohneAB ? "st-ok" : ""}" data-ohneab title="Für diese Rechnung gibt es keine AB (z.B. Regie, Reparatur) – AB-Meldungen ausblenden">${inv.ohneAB ? "✓ Keine AB vorhanden" : "🚫 Keine AB vorhanden!"}</button>
         </div>
@@ -5355,6 +5391,8 @@ function renderPruefPanel(el, getInv){
     });
   });
   wireDupButtons(el);
+  const dok = el.querySelector("[data-doppelok]");
+  if(dok) dok.addEventListener("click", async ()=>{ const i = getInv(); if(!i) return; const others = doppelteVon(i); i.doppelOk = true; try{ await window.fb.setDocMerge("invoices", i.id, { doppelOk: true }); for(const o of others){ o.doppelOk = true; await window.fb.setDocMerge("invoices", o.id, { doppelOk: true }); } toast("Als „keine Doppelrechnung“ bestätigt."); }catch(err){ showSaveError(err); } renderPruefPanel(el, getInv); });
   const abp = el.querySelector("[data-abklp]");
   if(abp) abp.addEventListener("click", async ()=>{ const i = getInv(); if(i && await toggleAbklaerung(i)) renderPruefPanel(el, getInv); });
   // Fokus fuer den schwebenden Assistenten: diese Rechnung ist gerade offen
@@ -6205,6 +6243,92 @@ async function mergeProjects(src, target, opts){
   await deleteProjectDoc(src.id);
 }
 
+/* ============================= KONTROLLE ALLER RECHNUNGEN (Nummern + Doppelrechnungen) ============================= */
+function auditInvoices(){
+  const res = { nrFalsch: [], nrFehlt: [], nrAuftrag: [], nrNichtImText: [], doppeltNr: [], doppeltBetrag: [], ohneText: 0, total: DB.invoices.length };
+  const stTxt = i => i.gedrucktAm ? "gedruckt" : ({ ok:"freigegeben", beanstandet:"beanstandet", offen:"offen" }[i.pruefung && i.pruefung.status] || "offen");
+  for(const inv of DB.invoices){
+    const alt = cleanRnr(inv.rechnungsnr);
+    const raw = String(inv.rawText || "");
+    if(!raw.trim()) res.ohneText++;
+    if(!alt){ res.nrFehlt.push({ inv, neu: raw ? findRechnungsnr(raw, inv.lieferant) : "" }); continue; }
+    if(extNums(alt).length){ res.nrAuftrag.push({ inv, neu: raw ? findRechnungsnr(raw, inv.lieferant) : "" }); continue; }
+    if(raw){
+      const neu = findRechnungsnr(raw, inv.lieferant);
+      if(neu && cleanRnr(neu).toLowerCase() !== alt.toLowerCase()) res.nrFalsch.push({ inv, neu });
+      else if(!raw.replace(/\s+/g,"").toLowerCase().includes(alt.replace(/\s+/g,"").toLowerCase())) res.nrNichtImText.push({ inv, neu: "" });
+    }
+  }
+  // Doppelrechnungen: gleicher Sub + gleiche Nr.
+  const seen = new Set();
+  const groupsNr = {};
+  DB.invoices.forEach(i => { const n = cleanRnr(i.rechnungsnr).toLowerCase(); if(!n) return; const k = normSupplierKey(i.lieferant) + "|" + n; (groupsNr[k] = groupsNr[k] || []).push(i); });
+  Object.values(groupsNr).forEach(g => {
+    const echte = g.filter((i, k) => !g.some((o, j) => j !== k && o.sammel && i.sammel && o.sammel.teil !== i.sammel.teil));
+    if(echte.length > 1 && !echte.every(i => i.doppelOk)){ res.doppeltNr.push(echte); echte.forEach(i => seen.add(i.id)); }
+  });
+  // gleicher Sub + gleicher Betrag + (gleicher Auftrag oder gleiches Datum), andere Nr.
+  const done = new Set();
+  DB.invoices.forEach(i => {
+    if(done.has(i.id) || seen.has(i.id) || i.doppelOk || !(num(i.total) > 0)) return;
+    const g = [i, ...DB.invoices.filter(o => o.id !== i.id && !o.doppelOk && !seen.has(o.id) && sameSupplier(o.lieferant, i.lieferant)
+      && num(o.total) != null && Math.abs(+o.total - +i.total) < 0.01 && sameObjekt(o, i))];
+    if(g.length > 1){ res.doppeltBetrag.push(g); g.forEach(x => done.add(x.id)); }
+  });
+  res.stTxt = stTxt;
+  return res;
+}
+function normSupplierKey(s){ const sub = getSubFor(s); return sub ? "sub:" + sub.id : String(s||"").toLowerCase().replace(/[^a-z0-9]/g,""); }
+function openInvoiceAudit(){
+  const r = auditInvoices();
+  const P = i => DB.projects.find(p => p.id === i.projectId);
+  const row = (i, extra) => `<tr>
+    <td>${escapeHtml(i.lieferant||"")}</td><td><b>${escapeHtml(i.rechnungsnr||"–")}</b></td><td>${escapeHtml(i.datum||"")}</td>
+    <td class="num">${num(i.total)!=null ? formatCHF(+i.total) : "–"}</td><td>${escapeHtml(shortText((P(i)||{}).name || i.objekt || "", 45))}</td>
+    <td><span class="pill ${i.gedrucktAm ? "neutral" : i.pruefung && i.pruefung.status==="ok" ? "ok" : i.pruefung && i.pruefung.status==="beanstandet" ? "danger" : "warn"}">${r.stTxt(i)}</span></td>
+    <td style="white-space:nowrap;">${extra||""} <button class="small" data-auopen="${i.id}">Öffnen</button></td></tr>`;
+  const fix = x => x.neu ? `<span class="muted">→</span> <b>${escapeHtml(x.neu)}</b> <button class="small primary" data-aufix="${x.inv.id}" data-nr="${escapeAttr(x.neu)}">Korrigieren</button>` : `<span class="muted">nicht automatisch lesbar</span>`;
+  const sec = (title, hint, n, body, color) => `<div class="card" style="border-left:4px solid ${n ? color : "var(--ok)"};margin-bottom:10px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><b>${n ? "⚠" : "✓"} ${title}</b><span class="pill ${n ? "danger" : "ok"}">${n}</span></div>
+    <div class="muted" style="font-size:12px;margin:2px 0 6px;">${hint}</div>${n ? `<div class="tablewrap"><table><tbody>${body}</tbody></table></div>` : ""}</div>`;
+  const nrFix = [...r.nrFalsch, ...r.nrAuftrag, ...r.nrFehlt].filter(x => x.neu);
+  const nDop = r.doppeltNr.length + r.doppeltBetrag.length;
+  const nNr = r.nrFalsch.length + r.nrAuftrag.length + r.nrFehlt.length + r.nrNichtImText.length;
+  showModal(`<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <h2 style="margin:0;">🔍 Kontrolle aller Rechnungen</h2>
+      <span class="muted">${r.total} Rechnungen geprüft${r.ohneText ? ` · ${r.ohneText} ohne gespeicherten Text (Nr. nicht nachprüfbar)` : ""}</span></div>
+    <div class="card" style="margin:10px 0;display:flex;gap:18px;flex-wrap:wrap;align-items:center;">
+      <span style="font-size:15px;"><b>${nDop}</b> mögliche Doppelrechnung(en)</span>
+      <span style="font-size:15px;"><b>${nNr}</b> Rechnungsnummer(n) zu prüfen</span>
+      ${nrFix.length ? `<button class="primary" id="auFixAll">✓ Alle ${nrFix.length} Nummern korrigieren</button>` : ""}
+    </div>
+    ${sec("Doppelrechnungen – gleiche Rechnungsnummer", "Gleicher Subunternehmer, gleiche Rechnungsnr. mehrfach erfasst.", r.doppeltNr.length,
+      r.doppeltNr.map(g => g.map((i,k) => row(i, k === 0 ? `<button class="small" data-auok="${g.map(x=>x.id).join(",")}">Keine Doppelrechnung</button>` : "")).join("") + `<tr><td colspan="7" style="padding:2px;background:#eee;"></td></tr>`).join(""), "var(--danger)")}
+    ${sec("Doppelrechnungen – gleicher Betrag", "Gleicher Subunternehmer, gleicher Betrag und gleiches Objekt – aber andere Rechnungsnummer.", r.doppeltBetrag.length,
+      r.doppeltBetrag.map(g => g.map((i,k) => row(i, k === 0 ? `<button class="small" data-auok="${g.map(x=>x.id).join(",")}">Keine Doppelrechnung</button>` : "")).join("") + `<tr><td colspan="7" style="padding:2px;background:#eee;"></td></tr>`).join(""), "var(--danger)")}
+    ${sec("Rechnungsnummer falsch gelesen", "Laut Rechnungstext steht dort eine andere Nummer.", r.nrFalsch.length, r.nrFalsch.map(x => row(x.inv, fix(x))).join(""), "var(--danger)")}
+    ${sec("Auftrags-/AB-Nummer als Rechnungsnummer", "Die gespeicherte Rechnungsnr. ist eine PE-Auftrags- oder AB-Nummer.", r.nrAuftrag.length, r.nrAuftrag.map(x => row(x.inv, fix(x))).join(""), "var(--danger)")}
+    ${sec("Rechnungsnummer fehlt", "Keine Rechnungsnummer gespeichert.", r.nrFehlt.length, r.nrFehlt.map(x => row(x.inv, fix(x))).join(""), "var(--warn)")}
+    ${sec("Rechnungsnummer nicht im Rechnungstext", "Die gespeicherte Nummer kommt im eingelesenen Text nicht vor (z.B. von Hand geändert oder Scan unleserlich) – bitte von Auge prüfen.", r.nrNichtImText.length, r.nrNichtImText.map(x => row(x.inv)).join(""), "var(--warn)")}
+    <div style="text-align:right;margin-top:8px;"><button id="auClose">Schliessen</button></div>`, "wide");
+  const again = () => openInvoiceAudit();
+  const save = async (inv, nr) => { const alt = inv.rechnungsnr || "leer"; inv.rechnungsnr = nr; inv.rechnungsnrKorrigiert = `${alt} → ${nr} (${new Date().toLocaleDateString("de-CH")})`; await window.fb.setDocMerge("invoices", inv.id, { rechnungsnr: nr, rechnungsnrKorrigiert: inv.rechnungsnrKorrigiert }); };
+  document.getElementById("auClose").addEventListener("click", ()=>{ closeModal(); render(); });
+  document.querySelectorAll("[data-auopen]").forEach(b => b.addEventListener("click", ()=>{ closeModal(); openLink({ type:"invoice", id: b.dataset.auopen }); }));
+  document.querySelectorAll("[data-aufix]").forEach(b => b.addEventListener("click", async ()=>{ const i = DB.invoices.find(x=>x.id===b.dataset.aufix); if(!i) return; try{ await save(i, b.dataset.nr); toast(`Rechnungsnr. auf ${b.dataset.nr} korrigiert.`); }catch(e){ showSaveError(e); } again(); }));
+  document.querySelectorAll("[data-auok]").forEach(b => b.addEventListener("click", async ()=>{
+    if(!confirm("Diese Rechnungen sind KEINE Doppelrechnungen (z.B. Teilrechnungen mit gleichem Betrag)?")) return;
+    for(const id of b.dataset.auok.split(",")){ const i = DB.invoices.find(x=>x.id===id); if(i){ i.doppelOk = true; try{ await window.fb.setDocMerge("invoices", id, { doppelOk: true }); }catch(e){ showSaveError(e); break; } } }
+    again();
+  }));
+  const fa = document.getElementById("auFixAll");
+  if(fa) fa.addEventListener("click", async ()=>{
+    if(!confirm(`${nrFix.length} Rechnungsnummern gemäss Rechnungstext korrigieren?`)) return;
+    let n = 0; for(const x of nrFix){ try{ await save(x.inv, x.neu); n++; }catch(e){ showSaveError(e); break; } }
+    toast(`${n} Rechnungsnummer(n) korrigiert.`); again();
+  });
+}
+
 /* ============================= AUFTRAEGE ANALYSIEREN & ZUSAMMENFUEHREN ============================= */
 function projectInvTotal(p){ return DB.invoices.filter(i=>i.projectId===p.id).reduce((s,i)=>s+(num(i.total)||0),0); }
 // Gruppen von Auftraegen, die zusammengehoeren: gleiche Auftragsnummer (sicher) oder gleiche Adresse ohne widersprechende Nummer
@@ -7023,6 +7147,23 @@ function beanWarnHtml(old, neuTotal){
   return `<div class="fd danger" style="margin:8px 0;font-size:13.5px;"><span class="fdi">⚠</span><span><b>Achtung: Rechnung ${escapeHtml(old.rechnungsnr||"")} von ${escapeHtml(old.lieferant||"")} wurde bereits BEANSTANDET</b>${old.pruefung && old.pruefung.at ? ` am ${escapeHtml(String(old.pruefung.at).split(",")[0])}` : ""}${old.pruefung && old.pruefung.by ? ` von ${escapeHtml(nameFromEmail(old.pruefung.by))}` : ""}${old.beanstandungExport ? ` · Beanstandung versendet ${escapeHtml(old.beanstandungExport)}` : ""}.
     <br>Objekt: ${escapeHtml(p ? p.name : (old.objekt||"–"))} · Betrag damals CHF ${formatCHF(+old.total||0)}${neuTotal!=null ? ` · jetzt CHF ${formatCHF(+neuTotal)}${gleich ? " <b>(gleicher Betrag – NICHT korrigiert!)</b>" : " (geändert)"}` : ""}${old.beanstandungText || (old.pruefung && old.pruefung.kommentar) ? `<br>Beanstandet wegen: <i>${escapeHtml(shortText(old.beanstandungText || old.pruefung.kommentar, 220))}</i>` : ""}</span></div>`;
 }
+// Moegliche Doppelrechnungen zu einer gespeicherten Rechnung
+// gleicher Auftrag oder gleiche Objektadresse (gleiches Datum allein reicht NICHT – Subs schreiben viele Rechnungen am selben Tag)
+function sameObjekt(a, b){
+  if(a.projectId && b.projectId && a.projectId === b.projectId) return true;
+  const ad = x => x.objekt || (DB.projects.find(p=>p.id===x.projectId)||{}).address || (DB.projects.find(p=>p.id===x.projectId)||{}).name || "";
+  const x = ad(a), y = ad(b);
+  return !!(x && y && scoreAddress(stripHaus(x), stripHaus(y)) >= 2);
+}
+function doppelteVon(inv){
+  const nr = cleanRnr(inv.rechnungsnr).toLowerCase();
+  const pid = inv.projectId;
+  return DB.invoices.filter(o => o.id !== inv.id && sameSupplier(o.lieferant, inv.lieferant)
+    && !(o.sammel && inv.sammel && o.sammel.teil !== inv.sammel.teil)
+    && ( (nr && cleanRnr(o.rechnungsnr).toLowerCase() === nr)
+      || (num(o.total) != null && num(inv.total) != null && Math.abs(+o.total - +inv.total) < 0.01 && +inv.total > 0
+          && sameObjekt(o, inv)) ));
+}
 function findExistingInvoice(parsed){
   const nr = cleanRnr(parsed.rechnungsnr).toLowerCase();
   const sameSup = DB.invoices.filter(i => sameSupplier(i.lieferant, parsed.lieferant));
@@ -7185,6 +7326,7 @@ function renderPrintCenter(){
   mainEl.innerHTML = `
     ${printTab==="neu"
       ? `<h1>② Prüfen</h1><p class="subtitle">Neu eingelesene Rechnungen. Jede Rechnung braucht eine <b>AB</b> (oder die Bestätigung „Keine AB vorhanden“). <b>Klick auf eine Zeile</b> öffnet den Prüfbericht. Alles ohne Auffälligkeiten mit einem Klick freigeben – danach erscheint es unter ③ Drucken.</p>
+         ${(() => { const a = auditInvoices(); const nd = a.doppeltNr.length + a.doppeltBetrag.length, nn = a.nrFalsch.length + a.nrAuftrag.length; return nd || nn ? `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 16px;border-left:4px solid var(--danger);"><span>🔍 <b>${nd}</b> mögliche Doppelrechnung(en)${nn ? ` · <b>${nn}</b> falsch gelesene Rechnungsnummer(n)` : ""} gefunden.</span><button class="small primary" data-openaudit>Jetzt kontrollieren</button></div>` : ""; })()}
          ${(() => { const g = DB.projects.length < 1500 ? findMergeGroups() : []; return g.length ? `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 16px;border-left:4px solid var(--warn);"><span>🔗 <b>${g.length}</b> Objekt(e) sind möglicherweise doppelt erfasst (gleiche Adresse) – Rechnungen sind verteilt.</span><button class="small primary" data-openmerge>Prüfen &amp; zusammenführen</button></div>` : ""; })()}
          ${(() => { const nb = DB.invoices.filter(i => invPrintState(i)==="beanstandet" && !i.beanstandungExport).length; return nb ? `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 16px;border-left:4px solid var(--danger);"><span><b>${nb}</b> beanstandete Rechnung(en) noch nicht als PDF versendet.</span><button class="small primary" id="goBeanPdf">📄 Beanstandungen als PDF</button></div>` : ""; })()}
          <details class="card" id="kalCard" ${KAL.open ? "open" : ""} style="padding:12px 16px;"><summary style="cursor:pointer;font-weight:700;">📅 Aufträge im Kalender des Subunternehmers suchen</summary><div id="kalSlot" style="margin-top:10px;"></div></details>
@@ -7265,6 +7407,7 @@ function renderPrintCenter(){
       ${printTab==="gedruckt" ? `<p class="muted" style="font-size:12px;">Nach dem Drucken wird die PDF gelöscht, um Speicher zu sparen. Nochmals drucken geht nur, wenn das Original noch vorhanden ist.</p>` : ""}`
     : `<div class="empty">${printQuery ? `Keine Treffer für „${escapeHtml(printQuery)}“ in diesem Tab.` : printTab==="bereit" ? "Keine freigegebenen Rechnungen zum Drucken." : printTab==="neu" ? "Keine neuen Rechnungen." : "Keine Einträge."}</div>`}`;
   mainEl.querySelectorAll("[data-openmerge]").forEach(b => b.addEventListener("click", openMergeAnalysis));
+  mainEl.querySelectorAll("[data-openaudit]").forEach(b => b.addEventListener("click", openInvoiceAudit));
   const gbp = document.getElementById("goBeanPdf");
   if(gbp) gbp.addEventListener("click", ()=>{ currentView = "print"; printTab = "beanstandet"; renderPrintCenter(); document.querySelectorAll(".navbtn").forEach(b=>b.classList.toggle("active", b.dataset.view==="print")); });
   const kc = document.getElementById("kalCard");
