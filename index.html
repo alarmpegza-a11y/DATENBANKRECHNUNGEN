@@ -578,6 +578,7 @@ function showDbError(context, err){
   document.body.prepend(banner);
 }
 
+let maintScheduled = false;
 function startDataListeners(){
   if(unsubProjects) unsubProjects();
   if(unsubInvoices) unsubInvoices();
@@ -587,14 +588,19 @@ function startDataListeners(){
     DB.projects = snap.docs.map(d=>({ id: d.id, ...d.data() }));
     rememberShadow("projects", snap);
     dataLoaded.projects = true;
-    if(!abMigrationDone) setTimeout(migrateABs, 0);
-    setTimeout(normalizeSupplierNames, 500);
-    setTimeout(fillMissingHouses, 1500);
-    setTimeout(cleanupEmptyProjects, 2500);
-    setTimeout(autoReparseBroken, 3500);
-    setTimeout(repairRechnungsnummern, 3000);
-    setTimeout(()=>loadExtern(), 1200);   // Kalender gleich beim Start laden (fuer Auftragsnummern)
-    setTimeout(kalBackfill, 4500);
+    // Aufraeum-/Pruefarbeiten nur EINMAL pro Sitzung, nacheinander mit Pausen (sonst friert die Oberflaeche ein)
+    if(!maintScheduled){
+      maintScheduled = true;
+      const jobs = [migrateABs, normalizeSupplierNames, ()=>loadExtern(), fillMissingHouses, cleanupEmptyProjects, repairRechnungsnummern, autoReparseBroken, kalBackfill];
+      const runNext = async (k) => {
+        if(k >= jobs.length) return;
+        const t = performance.now();
+        try{ await jobs[k](); }catch(e){ console.warn("Wartung", e); }
+        console.debug("Wartung", k, Math.round(performance.now() - t) + " ms");
+        setTimeout(()=>runNext(k + 1), 400);
+      };
+      setTimeout(()=>runNext(0), 800);
+    }
     renderFromSnapshot();
   }, (err)=> showDbError("projects", err));
   unsubInvoices = window.fb.watchCollection("invoices", (snap)=>{
@@ -681,6 +687,7 @@ function stripUndef(v){
   return v;
 }
 async function saveInvoice(inv){
+  bumpData();
   const { id, ...data0 } = inv;
   const data = stripUndef(data0);
   try{ await window.fb.setDocMerge("invoices", id, data); }
@@ -1011,7 +1018,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 03.12.2026 b · Kontrolle aller Rechnungen</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 03.12.2026 c · Schneller</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -2064,7 +2071,28 @@ function render(){
 }
 
 // Datenbank-Updates nicht mitten in eine Eingabe hinein rendern (Fokus/Cursor ginge verloren)
+/* ---------- Leistung: Zwischenspeicher, gilt bis zur naechsten Datenaenderung ---------- */
+let DATA_VER = 0;
+const MEMO = new Map();
+function memoVer(key, fn){
+  const k = DATA_VER + "|" + key;
+  if(MEMO.has(k)) return MEMO.get(k);
+  const v = fn(); MEMO.set(k, v); return v;
+}
+function bumpData(){ DATA_VER++; MEMO.clear(); }
+function lruGet(map, key, fn, max){
+  let v = map.get(key);
+  if(v === undefined){ v = fn(); if(map.size > (max || 20000)) map.clear(); map.set(key, v); }
+  return v;
+}
+// Mehrere Datenbank-Aenderungen kurz hintereinander -> nur EINMAL neu zeichnen
+let renderTimer = null;
 function renderFromSnapshot(){
+  bumpData();
+  if(renderTimer) return;
+  renderTimer = setTimeout(()=>{ renderTimer = null; renderFromSnapshotNow(); }, 80);
+}
+function renderFromSnapshotNow(){
   tryDeepLink();
   const ae = document.activeElement;
   if(ae && mainEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)){
@@ -3765,7 +3793,15 @@ function displayLabel(s){
   return shortText(t || String(s||"").trim(), 55);
 }
 
+const SUB_CACHE = { ref: null, map: new Map() };
 function getSubFor(name){
+  if(!name) return null;
+  if(SUB_CACHE.ref !== DB.subs){ SUB_CACHE.ref = DB.subs; SUB_CACHE.map = new Map(); }
+  const key = String(name);
+  if(SUB_CACHE.map.has(key)) return SUB_CACHE.map.get(key);
+  const r = getSubForRaw(name); SUB_CACHE.map.set(key, r); return r;
+}
+function getSubForRaw(name){
   if(!name) return null;
   const n = String(name).toLowerCase().trim();
   const c = String(name).toLowerCase().replace(/[^a-z0-9äöü]/g,"");
@@ -4219,6 +4255,12 @@ function outlierFor(inv, it){
 }
 
 function checkInvoice(inv){
+  if(!inv || !inv.id || !DB.invoices.includes(inv)) return checkInvoiceRaw(inv);
+  const fp = [inv.projectId, inv.haus, inv.total, inv.rechnungsnr, inv.lieferant, inv.datum, inv.ohneAB, inv.doppelOk, inv.weiterVerrechnen, inv.auftragsnummer,
+    inv.pruefung && inv.pruefung.status, (inv.quittiert||[]).length, JSON.stringify(inv.items||[]), JSON.stringify(inv.ausmass||null), inv.abklaerung && inv.abklaerung.aktiv].join("|");
+  return memoVer("chk:" + inv.id + ":" + fp, ()=> checkInvoiceRaw(inv)).slice();
+}
+function checkInvoiceRaw(inv){
   const S = getSettings();
   const f = [];
   const p = DB.projects.find(x=>x.id===inv.projectId);
@@ -4845,6 +4887,10 @@ async function loadExtern(force){
 }
 // passende Kalender-/Montage-Eintraege zu einer Rechnung oder einem Auftrag
 function extFor(inv, p){
+  if(!EXT.entries.length) return [];
+  return memoVer("ext:" + EXT.entries.length + ":" + (inv ? inv.id + ":" + (inv.auftragsnummer||"") + ":" + (inv.objekt||"") : "-") + ":" + (p ? p.id + ":" + (p.name||"") + ":" + (p.auftragsnummer||"") : "-"), ()=> extForRaw(inv, p));
+}
+function extForRaw(inv, p){
   if(!EXT.entries.length) return [];
   p = p || (inv ? DB.projects.find(x=>x.id===inv.projectId) : null);
   const nums = new Set([inv && inv.auftragsnummer, p && p.auftragsnummer, ...((p && p.abs) || []).flatMap(a=>[a.nr, a.anr])].flatMap(x => extNums(x).concat(extDigits(x).length >= 8 ? [extDigits(x)] : [])));
@@ -5502,7 +5548,9 @@ function renderItemsTable(container, getInv, onChange){
 
 const ADDR_GENERIC = new Set(["haus","häuser","block","etappe","neubau","umbau","sanierung","überbauung","uberbauung","mfh","efh","objekt","wohnung","wohnungen","baustelle","areal","parzelle","gebäude","gebaude","trakt","stockwerk","haupt"]);
 const STREET_RE = /(strasse|str|weg|gasse|platz|rain|ring|allee|halde|matt|matte|hof|quai|promenade|steig|stich|graben|berg|acker|feld|wiese|park)$/;
-function addrTokens(s){
+const ADDR_TOK_CACHE = new Map();
+function addrTokens(s){ return lruGet(ADDR_TOK_CACHE, String(s||""), ()=> addrTokensRaw(s)).slice(); }
+function addrTokensRaw(s){
   return String(s||"").toLowerCase().replace(/·\s*auftrag\b.*$/,"").replace(/([a-zäöüß])-(?=[a-zäöüß])/g, "$1 ").replace(/([a-zäöüß]{3,})str\.?(?=[\s,\d]|$)/g, "$1strasse").replace(/([a-zäöüß]{3,})\s+str(?:asse|\.)?(?=[\s,\d]|$)/g, "$1strasse").replace(/[,.\-\/()"'„“]/g," ").split(/\s+/)
     .filter(w => w.length>3 && !/^\d/.test(w) && !ADDR_GENERIC.has(w));
 }
@@ -5512,7 +5560,9 @@ function houseNo(s, street){
   return m ? m[1] : null;
 }
 // 0 = anderes Objekt, 1 = unsicher, >=2 = gleiches Objekt
-function deumlaut(t){ return String(t).replace(/ä/g,"a").replace(/ö/g,"o").replace(/ü/g,"u").replace(/ae/g,"a").replace(/oe/g,"o").replace(/ue/g,"u"); }
+const DEUML_CACHE = new Map();
+function deumlaut(t){ return lruGet(DEUML_CACHE, String(t), ()=> deumlautRaw(t)); }
+function deumlautRaw(t){ return String(t).replace(/ä/g,"a").replace(/ö/g,"o").replace(/ü/g,"u").replace(/ae/g,"a").replace(/oe/g,"o").replace(/ue/g,"u"); }
 // genau ein abweichender Buchstabe, und zwar ein Vokal (typischer OCR-Fehler: ü -> i/u). "Kirch" vs "Birch" zaehlt NICHT.
 function editDist1(a, b){
   if(a === b) return true;
@@ -5525,7 +5575,9 @@ function editDist1(a, b){
   }
   return true;
 }
-function tokEq(x, y){
+const TOKEQ_CACHE = new Map();
+function tokEq(x, y){ return lruGet(TOKEQ_CACHE, x + "\u0001" + y, ()=> tokEqRaw(x, y), 60000); }
+function tokEqRaw(x, y){
   if(x === y) return true;
   const a = deumlaut(x), b = deumlaut(y);
   if(a === b) return true;
@@ -5545,7 +5597,9 @@ function levLe1(a, b){
   }
   return edits + (a.length - i) + (b.length - j) <= 1;
 }
-function scoreAddress(a, b){
+const ADDR_SCORE_CACHE = new Map();
+function scoreAddress(a, b){ return lruGet(ADDR_SCORE_CACHE, String(a||"") + "\u0001" + String(b||""), ()=> scoreAddressRaw(a, b), 60000); }
+function scoreAddressRaw(a, b){
   const ta = addrTokens(a), tb = addrTokens(b);
   if(!ta.length || !tb.length) return 0;
   const overlap = ta.filter(t=>tb.some(u=>tokEq(t,u)));
@@ -6078,7 +6132,8 @@ function askNewHaus(){
 
 /* ============================= AUFGABEN / MITTEILUNGEN ============================= */
 
-function computeProjectTodos(){
+function computeProjectTodos(){ return memoVer("ptodos", computeProjectTodosRaw); }
+function computeProjectTodosRaw(){
   const t = [];
   DB.projects.forEach(p=>{
     const invs = DB.invoices.filter(i=>i.projectId===p.id);
@@ -6244,7 +6299,8 @@ async function mergeProjects(src, target, opts){
 }
 
 /* ============================= KONTROLLE ALLER RECHNUNGEN (Nummern + Doppelrechnungen) ============================= */
-function auditInvoices(){
+function auditInvoices(){ return memoVer("audit", auditInvoicesRaw); }
+function auditInvoicesRaw(){
   const res = { nrFalsch: [], nrFehlt: [], nrAuftrag: [], nrNichtImText: [], doppeltNr: [], doppeltBetrag: [], ohneText: 0, total: DB.invoices.length };
   const stTxt = i => i.gedrucktAm ? "gedruckt" : ({ ok:"freigegeben", beanstandet:"beanstandet", offen:"offen" }[i.pruefung && i.pruefung.status] || "offen");
   for(const inv of DB.invoices){
@@ -6332,13 +6388,22 @@ function openInvoiceAudit(){
 /* ============================= AUFTRAEGE ANALYSIEREN & ZUSAMMENFUEHREN ============================= */
 function projectInvTotal(p){ return DB.invoices.filter(i=>i.projectId===p.id).reduce((s,i)=>s+(num(i.total)||0),0); }
 // Gruppen von Auftraegen, die zusammengehoeren: gleiche Auftragsnummer (sicher) oder gleiche Adresse ohne widersprechende Nummer
-function findMergeGroups(){
+function findMergeGroups(){ return memoVer("merge", findMergeGroupsRaw); }
+function findMergeGroupsRaw(){
   const ps = DB.projects.slice();
   const nums = new Map(ps.map(p => [p.id, projNums(p)]));
   const parent = new Map(ps.map(p => [p.id, p.id]));
   const find = x => { while(parent.get(x) !== x){ parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
   const why = {};
-  for(let i = 0; i < ps.length; i++) for(let j = i+1; j < ps.length; j++){
+  // Vorfilter: nur Auftraege vergleichen, die eine Nummer oder einen Wortanfang teilen (statt jeder mit jedem)
+  const keysOf = p => { const k = new Set([...nums.get(p.id)].map(n => "#" + n));
+    [p.address, p.name, ...(p.abs||[]).map(a=>a.baustelle)].forEach(t => addrTokens(t).forEach(w => k.add(deumlaut(w).slice(0,2)))); return k; };
+  const bucket = new Map();
+  ps.forEach((p, i) => keysOf(p).forEach(k => { if(!bucket.has(k)) bucket.set(k, []); bucket.get(k).push(i); }));
+  const pairs = new Set();
+  bucket.forEach(list => { if(list.length > 400) return; for(let x = 0; x < list.length; x++) for(let y = x+1; y < list.length; y++) pairs.add(list[x] * 100000 + list[y]); });
+  for(const pr of pairs){
+    const i = Math.floor(pr / 100000), j = pr % 100000;
     const a = ps[i], b = ps[j], na = nums.get(a.id), nb = nums.get(b.id);
     if((a.notDup||[]).includes(b.id) || (b.notDup||[]).includes(a.id)) continue;
     const shared = [...na].filter(n => nb.has(n));
@@ -7156,6 +7221,11 @@ function sameObjekt(a, b){
   return !!(x && y && scoreAddress(stripHaus(x), stripHaus(y)) >= 2);
 }
 function doppelteVon(inv){
+  // gespeicherte Rechnung -> Ergebnis pro Datenstand merken; neue (noch nicht gespeicherte) immer frisch rechnen
+  if(inv && inv.id && DB.invoices.some(i => i === inv)) return memoVer("dop:" + inv.id, ()=> doppelteVonRaw(inv));
+  return doppelteVonRaw(inv);
+}
+function doppelteVonRaw(inv){
   const nr = cleanRnr(inv.rechnungsnr).toLowerCase();
   const pid = inv.projectId;
   return DB.invoices.filter(o => o.id !== inv.id && sameSupplier(o.lieferant, inv.lieferant)
