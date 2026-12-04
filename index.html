@@ -15,7 +15,7 @@
   import {
     getFirestore, collection, doc, setDoc, addDoc, updateDoc, deleteDoc,
     onSnapshot, getDoc, getDocs, serverTimestamp, query, where
-    , initializeFirestore, getDocFromServer
+    , initializeFirestore, getDocFromServer, runTransaction
   } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
   const firebaseConfig = {
@@ -52,6 +52,17 @@
 
     setDoc: (col, id, data) => setDoc(doc(dbFs, col, id), data),
     setDocMerge: (col, id, data) => setDoc(doc(dbFs, col, id), data, { merge: true }),
+    // naechste Barcode-Nummern der Rolle reservieren (Transaktion: nie doppelt, auch wenn zwei Personen gleichzeitig drucken)
+    takeBarcodes: (n) => runTransaction(dbFs, async (tx) => {
+      const ref = doc(dbFs, "einstellungen", "global");
+      const snap = await tx.get(ref);
+      const b = (snap.exists() && snap.data().barcode) || {};
+      const ende = +b.ende || 0; let next = +b.naechste || +b.start || 0;
+      const out = [];
+      for(let i = 0; i < n; i++){ if(!ende || next > ende){ out.push(null); continue; } out.push(next++); }
+      tx.update(ref, { "barcode.naechste": next });
+      return out;
+    }),
     getServerDoc: async (col, id) => { const d = await getDocFromServer(doc(dbFs, col, id)); return d.exists() ? d.data() : null; },
     updateDoc: (col, id, data) => updateDoc(doc(dbFs, col, id), data),
     deleteDoc: (col, id) => deleteDoc(doc(dbFs, col, id)),
@@ -377,6 +388,7 @@
   .pstamp{position:absolute;cursor:grab;touch-action:none;outline:1px dashed rgba(30,90,200,.55);outline-offset:4px;}
   .wvstamp{position:absolute;right:calc(100% + 6%);top:0;width:62%;}
   .wvstamp.below{right:auto;left:0;top:calc(100% + 8%);}
+  .pbc{width:78%;margin:0 0 5% 2%;}
   .pnr{margin-top:3%;font-family:Verdana,Arial,Helvetica,sans-serif;font-size:clamp(9px,1.45vw,13px);color:#1f2f8f;font-weight:600;line-height:1.35;}
   .pnr ~ .wvstamp.below{top:calc(100% + 14%);}
   body.printing .pnr{font-size:3.2mm;}
@@ -1018,7 +1030,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 03.12.2026 c · Schneller</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 04.12.2026 · Barcode-Rolle</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -2624,7 +2636,7 @@ function renderSupplierDetail(name){
             return `<tr class="${invoiceNeedsReview(inv)?'needs-review':''}">
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.datum||"—")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${p?escapeHtml(p.name):'<span class="muted">gelöschter Auftrag</span>'}</td>
-              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${!inv.doppelOk && doppelteVon(inv).length ? ` <span class="pill danger" title="${escapeAttr(doppelteVon(inv).map(o=>(o.rechnungsnr||"ohne Nr.")+" vom "+(o.datum||"?")).join(", "))}">⚠ doppelt?</span>` : ""}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
+              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${inv.barcode ? ` <span class="pill neutral" title="Barcode-Sticker">🏷️ ${escapeHtml(String(inv.barcode))}</span>` : ""}${!inv.doppelOk && doppelteVon(inv).length ? ` <span class="pill danger" title="${escapeAttr(doppelteVon(inv).map(o=>(o.rechnungsnr||"ohne Nr.")+" vom "+(o.datum||"?")).join(", "))}">⚠ doppelt?</span>` : ""}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${invoiceNeedsReview(inv) ? `<span class="pill warn">⚠ Prüfen</span> ` : ""}${inv.items.map(it=>`<span class="tag">${escapeHtml(it.category)}: ${it.menge??"?"} ${escapeHtml(it.einheit||"")}</span>`).join(" ")}</td>
               <td>${findingsPill(inv)}</td>
               <td><button class="small danger" data-delinv2="${inv.id}" ${canDeleteInvoice(inv)?"":"disabled title='Nur eigene Rechnungen innerhalb von 5 Stunden, sonst Admin'"}>Löschen</button></td>
@@ -3547,7 +3559,7 @@ function renderInvoices(){
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.datum||"—")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.lieferant||"—")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${p?escapeHtml(p.name):'<span class="muted">gelöschter Auftrag</span>'}${inv.haus?` <span class="hchip ok">${escapeHtml(inv.haus)}</span>`:""}${extLine(extFor(inv, p), true)}</td>
-              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${!inv.doppelOk && doppelteVon(inv).length ? ` <span class="pill danger" title="${escapeAttr(doppelteVon(inv).map(o=>(o.rechnungsnr||"ohne Nr.")+" vom "+(o.datum||"?")).join(", "))}">⚠ doppelt?</span>` : ""}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
+              <td style="cursor:pointer;" data-goto="${inv.projectId}">${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}${abklTag(inv)}${inv.barcode ? ` <span class="pill neutral" title="Barcode-Sticker">🏷️ ${escapeHtml(String(inv.barcode))}</span>` : ""}${!inv.doppelOk && doppelteVon(inv).length ? ` <span class="pill danger" title="${escapeAttr(doppelteVon(inv).map(o=>(o.rechnungsnr||"ohne Nr.")+" vom "+(o.datum||"?")).join(", "))}">⚠ doppelt?</span>` : ""}${inv.beanstandungExport && invPrintState(inv)==="beanstandet" ? ` <span class="pill neutral" title="Beanstandung als PDF erstellt">📄 ${escapeHtml(inv.beanstandungExport)}</span>` : ""}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}">${invoiceNeedsReview(inv) ? `<span class="pill warn">⚠ Prüfen</span> ` : ""}${inv.items.map(it=>`<span class="tag">${escapeHtml(it.category)}: ${it.menge??"?"} ${escapeHtml(it.einheit||"")}</span>`).join(" ")}</td>
               <td style="cursor:pointer;" data-goto="${inv.projectId}" data-openinv="${inv.id}">${findingsPill(inv)}</td>
               <td style="font-size:11.5px;" class="muted" title="${escapeAttr((inv.verlauf||[]).slice(-1).map(e=>e.was).join(""))}">${inv.geaendertAm ? `${escapeHtml(inv.geaendertName || nameFromEmail(inv.geaendertVon))}<br>${escapeHtml(String(inv.geaendertAm).replace(/,\s*/, " "))}` : "–"}</td>
@@ -4615,6 +4627,115 @@ async function doExportBeanstandungen(invs, name){
   const stamp = `${new Date().toLocaleDateString("de-CH")} ${initialsFor(currentUser.email)}`;
   for(const inv of invs){ inv.beanstandungExport = stamp; try{ await window.fb.setDocMerge("invoices", inv.id, { beanstandungExport: stamp }); }catch(e){} }
   if(["print","check"].includes(currentView)) renderPrintCenter();
+}
+
+/* ============================= BARCODE-ETIKETTEN (Code 39, wie die Rollen-Sticker) ============================= */
+// Sticker: Code 39 mit Inhalt "000" + Nummer (z.B. 000619925), lesbar darunter nur die Nummer (619925)
+const C39 = { "0":"nnnwwnwnn","1":"wnnwnnnnw","2":"nnwwnnnnw","3":"wnwwnnnnn","4":"nnnwwnnnw","5":"wnnwwnnnn","6":"nnwwwnnnn","7":"nnnwnnwnw","8":"wnnwnnwnn","9":"nnwwnnwnn","*":"nwnnwnwnn" };
+function barcodeCode(nr){ return "000" + String(nr); }
+function barcodeSvg(nr){
+  const code = "*" + barcodeCode(nr) + "*";
+  const N = 2, W = 5, H = 64;               // Modulbreiten (Verhaeltnis 1:2.5, gut lesbar)
+  let x = 10, bars = "";
+  for(let c = 0; c < code.length; c++){
+    const p = C39[code[c]]; if(!p) continue;
+    for(let i = 0; i < 9; i++){
+      const w = p[i] === "w" ? W : N;
+      if(i % 2 === 0) bars += `<rect x="${x}" y="0" width="${w}" height="${H}"/>`;
+      x += w;
+    }
+    x += N;                                  // Zeichenabstand
+  }
+  const total = x + 8;
+  return `<svg class="pbarcode" viewBox="0 0 ${total} ${H + 30}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;display:block;background:#fff;">
+    <g fill="#000">${bars}</g>
+    <text x="${total/2}" y="${H + 25}" text-anchor="middle" font-family="'Times New Roman', Times, serif" font-weight="700" font-size="26" fill="#000">${escapeHtml(String(nr))}</text></svg>`;
+}
+function barcodeCfg(){
+  const b = (DB.settings && DB.settings.barcode) || {};
+  return { aktiv: b.aktiv !== false && !!b.ende, start: +b.start || 0, ende: +b.ende || 0, naechste: +b.naechste || +b.start || 0, warnAb: +b.warnAb || 50, rollen: b.rollen || [] };
+}
+function barcodeRest(){ const b = barcodeCfg(); return b.ende ? Math.max(0, b.ende - b.naechste + 1) : 0; }
+function barcodeHtml(inv){ return inv.barcode ? `<div class="pbc">${barcodeSvg(inv.barcode)}</div>` : ""; }
+// Vor dem Drucken: allen neuen Rechnungen (noch nie gedruckt, noch ohne Barcode) die naechsten Nummern der Rolle geben.
+// Rechnungen aus dem Archiv (frueher gedruckt) bekommen KEINEN neuen Barcode – sie haben schon einen Papier-Sticker.
+async function assignBarcodes(invs){
+  const b = barcodeCfg();
+  if(!b.aktiv) return { n: 0 };
+  const pdfKey = i => i.pdfId ? i.pdfId + "|" + (i.pdfPages||[]).join(",") : "";
+  const need = [], seenKey = new Map();
+  for(const inv of invs){
+    if(inv.barcode || inv.gedrucktAm) continue;
+    const k = pdfKey(inv);
+    if(k && seenKey.has(k)){ seenKey.get(k).push(inv); continue; }   // Sammelrechnung: alle Teile gleicher Barcode
+    const grp = [inv]; if(k) seenKey.set(k, grp); need.push(grp);
+  }
+  if(!need.length) return { n: 0 };
+  let nums;
+  try{ nums = await window.fb.takeBarcodes(need.length); }
+  catch(err){ showDbError("Barcode-Nummern", err); return { n: 0, fehler: true }; }
+  for(let i = 0; i < need.length; i++){
+    const nr = nums[i];
+    if(!nr) break;
+    for(const inv of need[i]){
+      inv.barcode = nr;
+      try{ await window.fb.setDocMerge("invoices", inv.id, { barcode: nr }); }catch(e){ showSaveError(e); }
+    }
+  }
+  const fehlen = need.length - nums.filter(Boolean).length;
+  const rest = barcodeRest();
+  if(fehlen > 0) alert(`⚠ BARCODE-ROLLE AUFGEBRAUCHT!\n\n${fehlen} Rechnung(en) haben keinen Barcode bekommen.\nBitte neue Rolle einlegen und unter „Preise & Einstellungen → Barcode-Rolle“ Anfang und Ende der neuen Rolle eintragen.`);
+  else if(rest <= b.warnAb) toast(`⚠ Barcode-Rolle: nur noch ${rest} Nummer(n) übrig – bald neue Rolle!`);
+  return { n: nums.filter(Boolean).length, fehlen };
+}
+function barcodeSettingsCard(){
+  const b = barcodeCfg(), rest = barcodeRest(), canEdit = hasPerm("editPreise");
+  const total = b.ende && b.start ? b.ende - b.start + 1 : 0;
+  const pct = total ? Math.round(100 * (total - rest) / total) : 0;
+  return `<div class="card" id="bcCard">
+    <h2>🏷️ Barcode-Rolle (Eingangs-Sticker)</h2>
+    <p class="muted" style="font-size:12.5px;">Beim Drucken bekommt jede neue Rechnung automatisch den nächsten Barcode der Rolle – über dem Stempel, wie der Papier-Sticker (Code 39, mit „000“ vorne). Die Nummer bleibt fest bei der Rechnung, auch beim Nachdrucken.</p>
+    ${b.ende ? `<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin:8px 0;">
+        <div style="width:200px;">${barcodeSvg(b.naechste <= b.ende ? b.naechste : b.ende)}</div>
+        <div>
+          <div>Rolle: <b>${b.start}</b> bis <b>${b.ende}</b></div>
+          <div>Nächster Barcode: <b style="font-size:17px;">${b.naechste <= b.ende ? b.naechste : "– aufgebraucht –"}</b></div>
+          <div>Noch übrig: <b style="color:${rest <= b.warnAb ? "var(--danger)" : "inherit"};">${rest}</b> von ${total}</div>
+          <div style="height:8px;width:260px;background:#e5e7eb;border-radius:4px;margin-top:6px;"><div style="height:8px;width:${pct}%;background:${rest <= b.warnAb ? "var(--danger)" : "var(--accent)"};border-radius:4px;"></div></div>
+        </div>
+      </div>
+      ${rest === 0 ? `<div class="fd danger"><span class="fdi">✗</span><span><b>Rolle aufgebraucht!</b> Bitte neue Rolle eintragen.</span></div>` : rest <= b.warnAb ? `<div class="fd warn"><span class="fdi">⚠</span><span>Nur noch ${rest} Barcodes – bald neue Rolle bereitlegen.</span></div>` : ""}`
+      : `<div class="fd warn"><span class="fdi">⚠</span><span>Noch keine Rolle eingetragen – beim Drucken wird kein Barcode aufgedruckt.</span></div>`}
+    ${canEdit ? `<div class="row" style="gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px;">
+        <label class="field" style="margin:0;"><span>Neue Rolle: erste Nummer</span><input type="number" id="bcStart" placeholder="z.B. 182501" style="width:150px;"></label>
+        <label class="field" style="margin:0;"><span>letzte Nummer</span><input type="number" id="bcEnde" placeholder="z.B. 185000" style="width:150px;"></label>
+        <button class="primary" id="bcSave">🏷️ Neue Rolle übernehmen</button>
+        ${b.ende ? `<label class="field" style="margin:0;"><span>Nächste Nr. korrigieren</span><input type="number" id="bcNext" value="${b.naechste}" style="width:130px;"></label><button id="bcNextSave">Speichern</button>` : ""}
+        <label class="field" style="margin:0;"><span>Warnen ab (Rest)</span><input type="number" id="bcWarn" value="${b.warnAb}" style="width:90px;"></label>
+        <label style="display:flex;gap:6px;align-items:center;margin-left:8px;"><input type="checkbox" id="bcAktiv" ${b.aktiv || !b.ende ? "checked" : ""} style="width:auto;"> Barcode beim Drucken aufdrucken</label>
+      </div>` : `<div class="muted" style="font-size:12px;">Rolle eintragen: braucht die Berechtigung „Preise bearbeiten“.</div>`}
+  </div>`;
+}
+function wireBarcodeSettings(){
+  const sv = document.getElementById("bcSave"); if(!sv) return;
+  const saveB = async (upd, msg) => {
+    const cur = (DB.settings && DB.settings.barcode) || {};
+    const neu = { ...cur, ...upd };
+    try{ await window.fb.setDocMerge("einstellungen", "global", { barcode: neu }); DB.settings = { ...(DB.settings||{}), barcode: neu }; toast(msg); renderSettings(); }
+    catch(err){ showDbError("einstellungen", err); }
+  };
+  sv.addEventListener("click", ()=>{
+    const s = parseInt(document.getElementById("bcStart").value, 10), e = parseInt(document.getElementById("bcEnde").value, 10);
+    if(!s || !e || e < s){ toast("Bitte erste und letzte Nummer der Rolle eintragen (letzte ≥ erste)."); return; }
+    const b = barcodeCfg();
+    if(b.ende && b.naechste <= b.ende && !confirm(`Auf der aktuellen Rolle sind noch ${barcodeRest()} Nummern übrig. Trotzdem neue Rolle ${s}–${e} starten?`)) return;
+    const rollen = (b.rollen || []).concat(b.ende ? [{ start: b.start, ende: b.ende, bis: b.naechste - 1, gewechselt: new Date().toLocaleDateString("de-CH") }] : []).slice(-20);
+    saveB({ start: s, ende: e, naechste: s, aktiv: true, rollen }, `Neue Rolle ${s}–${e} eingetragen.`);
+  });
+  const nx = document.getElementById("bcNextSave");
+  if(nx) nx.addEventListener("click", ()=>{ const v = parseInt(document.getElementById("bcNext").value, 10); if(!v) return; saveB({ naechste: v }, `Nächste Nummer: ${v}`); });
+  document.getElementById("bcWarn").addEventListener("change", e => saveB({ warnAb: parseInt(e.target.value, 10) || 50 }, "Gespeichert."));
+  document.getElementById("bcAktiv").addEventListener("change", e => saveB({ aktiv: e.target.checked }, e.target.checked ? "Barcode wird aufgedruckt." : "Barcode wird NICHT mehr aufgedruckt."));
 }
 
 /* ============================= REGIEN & MEHRPREISE ============================= */
@@ -5793,6 +5914,7 @@ function renderSettings(){
     <h1>Einstellungen</h1>
     <p class="subtitle">Preise und Stundenansätze pro Subunternehmer sowie die Prüf-Toleranzen. Das ist die Grundlage für die automatische Rechnungskontrolle.</p>
     ${canEdit ? "" : `<div class="card" style="background:var(--warn-bg);border-color:var(--warn-bg);">Nur Lesen – zum Bearbeiten braucht es die Berechtigung „Preise bearbeiten“ (Benutzerverwaltung).</div>`}
+    ${barcodeSettingsCard()}
     <div class="card">
       <h2>Prüf-Toleranzen</h2>
       <div class="row" style="flex-wrap:wrap;">
@@ -5861,6 +5983,7 @@ function renderSettings(){
   mainEl.querySelectorAll("[data-subname]").forEach(el=>{
     el.addEventListener("click", ()=> navigateTo("subPrices", { supplierName: el.dataset.subname }));
   });
+  wireBarcodeSettings();
 }
 
 function renderSubPrices(name){
@@ -7359,7 +7482,7 @@ let printQuery = "";
 function invSearchText(inv){
   const p = DB.projects.find(x=>x.id===inv.projectId);
   const d = toDateSafe(inv.createdAt);
-  return [extSearchText(inv), inv.lieferant, inv.rechnungsnr, inv.auftragsnummer, inv.datum, inv.haus, inv.objekt, p && p.name, p && p.address, p && p.auftragsnummer,
+  return [extSearchText(inv), inv.barcode ? String(inv.barcode) + " " + barcodeCode(inv.barcode) : "", inv.lieferant, inv.rechnungsnr, inv.auftragsnummer, inv.datum, inv.haus, inv.objekt, p && p.name, p && p.address, p && p.auftragsnummer,
     inv.total!=null ? formatCHF(+inv.total) : "", inv.total!=null ? String(inv.total) : "",
     d ? d.toLocaleDateString("de-CH") : "", inv.gedrucktAm, inv.gedrucktVon, inv.pruefung && inv.pruefung.kommentar]
     .filter(Boolean).join(" ").toLowerCase();
@@ -7407,6 +7530,7 @@ function renderPrintCenter(){
       ${tabBtn("gedruckt","Gedruckt (Archiv)",false)}
       ${tabBtn("beanstandet","Beanstandet",false)}
     </div>`}
+    ${(() => { const b = barcodeCfg(), r = barcodeRest(); if(!b.ende) return ""; return r === 0 ? `<div class="fd danger"><span class="fdi">🏷️</span><span><b>Barcode-Rolle aufgebraucht!</b> Neue Rolle einlegen und unter „Preise &amp; Einstellungen → Barcode-Rolle“ eintragen.</span></div>` : r <= b.warnAb ? `<div class="fd warn"><span class="fdi">🏷️</span><span>Barcode-Rolle: nur noch <b>${r}</b> Nummern übrig (nächste ${b.naechste}) – bald neue Rolle.</span></div>` : ""; })()}
     ${printTab==="beanstandet" && list.length ? (() => {
       const offen = list.filter(i => !i.beanstandungExport);
       const subsB = {}; list.forEach(i => { const k = i.lieferant || "Unbekannt"; (subsB[k] = subsB[k] || []).push(i); });
@@ -7617,6 +7741,7 @@ function wvSetAll(inv, on){
 }
 async function openPrintPreview(invs){
   if(!invs.length) return;
+  await assignBarcodes(invs);
   closePrintPreview();
   const root = document.createElement("div");
   root.id = "printRoot";
@@ -7635,7 +7760,7 @@ async function openPrintPreview(invs){
       ${invs.map((inv,i)=>`<a href="#" data-pjump="${inv.id}" id="pidx-${inv.id}"><span class="pnum">${i+1}</span><span class="ptxt">${escapeHtml(label(inv))}</span><span class="pst" id="pst-${inv.id}">⏳</span></a>`).join("")}
     </div>
     <div id="ppPages">${invs.map((inv,i)=>`
-      <div class="pinvhead noprint" id="phead-${inv.id}"><span class="pnum">${i+1}</span> ${escapeHtml(label(inv))}${wvAny(inv) ? ` <span class="pill danger">↗ WEITER VERRECHNEN wird gestempelt</span>` : ""}${stempelNummern(inv).length ? ` <span class="pill neutral">+ ${escapeHtml(stempelNummern(inv).join(" · "))} unter Stempel</span>` : ""} <span class="muted" id="pmsg-${inv.id}">– wird geladen…</span></div>
+      <div class="pinvhead noprint" id="phead-${inv.id}"><span class="pnum">${i+1}</span> ${escapeHtml(label(inv))}${wvAny(inv) ? ` <span class="pill danger">↗ WEITER VERRECHNEN wird gestempelt</span>` : ""}${stempelNummern(inv).length ? ` <span class="pill neutral">+ ${escapeHtml(stempelNummern(inv).join(" · "))} unter Stempel</span>` : ""}${inv.barcode ? ` <span class="pill neutral">🏷️ Barcode ${escapeHtml(String(inv.barcode))}</span>` : barcodeCfg().aktiv && !inv.gedrucktAm ? ` <span class="pill danger">🏷️ kein Barcode – Rolle aufgebraucht?</span>` : ""} <span class="muted" id="pmsg-${inv.id}">– wird geladen…</span></div>
       <div class="pinvbody" id="pbody-${inv.id}"><div class="ppage ploading"><div>⏳ Original wird geladen…</div></div></div>`).join("")}
     </div>`;
   document.body.appendChild(root);
@@ -7705,7 +7830,7 @@ async function openPrintPreview(invs){
       body.innerHTML = imgs.map((src, n)=>`
         <div class="ppage" data-inv="${inv.id}">
           <img src="${src}" alt="">
-          ${n===0 ? `<div class="pstamp" data-stamp="${inv.id}" style="left:${pos.x}%;top:${pos.y}%;width:${STAMP_WIDTH_PCT}%;">${stampSvg(eingangsDatum(inv), matPreisVermerk(inv), { wv: wvAny(inv) })}${stempelNrHtml(inv)}</div>` : ""}
+          ${n===0 ? `<div class="pstamp" data-stamp="${inv.id}" style="left:${pos.x}%;top:${pos.y}%;width:${STAMP_WIDTH_PCT}%;">${barcodeHtml(inv)}${stampSvg(eingangsDatum(inv), matPreisVermerk(inv), { wv: wvAny(inv) })}${stempelNrHtml(inv)}</div>` : ""}
         </div>`).join("");
       body.querySelectorAll(".pstamp").forEach(wireStamp);
       msg.textContent = `– ${imgs.length} Seite(n), Stempel verschiebbar`;
