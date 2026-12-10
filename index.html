@@ -1030,7 +1030,7 @@ function updateSidebarForUser(){
     <div style="font-size:11.5px;opacity:.7;">${escapeHtml(currentUser.email)}</div>
     <div style="font-size:11px;opacity:.55;margin-bottom:8px;">${roleLabel}${profileFound?"":" (kein Profil gefunden!)"}</div>
     <button id="logoutBtn" style="width:100%;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:rgba(255,255,255,0.8);font-size:12px;">Abmelden</button>
-    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 04.12.2026 · Barcode-Rolle</div>
+    <div id="appVersion" style="margin-top:8px;font-size:10.5px;color:rgba(255,255,255,0.55);text-align:center;">Version 10.12.2026 · Kujtim-Rechnungen</div>
   `;
   document.getElementById("logoutBtn").addEventListener("click", ()=> window.fb.logout());
   document.getElementById("navAdmin").style.display = isAdmin() ? "" : "none";
@@ -1367,6 +1367,16 @@ function parseInvoiceText(text){
     if(!m) m = text.match(/Baustelle\s+[\d\/A-Za-z.\-]+\s*\n?\s*([^\n]+)/i);
     if(m) result.objekt = sanitizeObjekt(m[1]);
   }
+  // Objekt als eigene Zeile direkt unter "Pos. Beschreibung …" (z.B. Kujtim: "Hengstweidstrasse, Hochdorf (261173970)")
+  if(!result.objekt){
+    const hi = rawLines.findIndex(l => /^Pos\.?\s+(?:Beschreibung|Bezeichnung|Text|Leistung)\b/i.test(l));
+    const cand = hi > -1 ? String(rawLines[hi+1]||"").trim() : "";
+    if(cand && !/^\d/.test(cand) && /[A-Za-zÄÖÜäöü]{4,}/.test(cand) && cand.length < 100 && !/^(zwischentotal|total|summe|mwst)/i.test(cand)){
+      const pm = cand.match(/\(\s*(?:A-?)?(2\d{7,8})\s*\)/);
+      if(pm) result._kopfAuftrag = pm[1];
+      result.objekt = sanitizeObjekt(cand.replace(/\s*\(\s*(?:A-?)?2\d{7,8}\s*\)/, " ").replace(/\s{2,}/g," ").trim());
+    }
+  }
   if(!result.objekt) result.objekt = objektFromLabels(rawLines, isOwnCompanyLine, result.lieferant);
   if(!result.objekt) result.objekt = objektAfterTitle(rawLines);
   if(!result.objekt) result.objekt = objektAfterRecipient(rawLines);
@@ -1390,6 +1400,8 @@ function parseInvoiceText(text){
   if(!m) m = text.match(/Auftrag(?:s)?-?Nr\.?:?\s*([A-Za-z0-9.\-\/]+)/i);
   if(!m) m = text.match(/Auf-?Nr\.?:?\s*([A-Za-z0-9.\-\/]+)/i);
   if(m) result.auftragsnummer = m[1].trim();
+  if(result._kopfAuftrag){ if(!validPENr(result.auftragsnummer)) result.auftragsnummer = result._kopfAuftrag; }
+  delete result._kopfAuftrag;
   if(!result.auftragsnummer){
     m = text.match(/(\d{6,})\s*\/\s*[A-ZÄÖÜ]/);
     if(m) result.auftragsnummer = m[1];
@@ -1607,6 +1619,20 @@ function parseInvoiceText(text){
     });
   }
 
+  // "Element (Montage)" ohne VW/TW: Typ ueber den Einheitspreis bestimmen – z.B. Kujtim 200.- = Vorwand, 230.- = Raumtrenner
+  if(result.items.some(it => it.category === "Elemente")){
+    const known = new Map();
+    const addK = (cat, ep) => { ep = num(ep); if(ep == null || ep <= 0 || !["VW","TW"].includes(cat)) return; const k = (+ep).toFixed(2); if(!known.has(k)) known.set(k, new Set()); known.get(k).add(cat); };
+    result.items.forEach(it => addK(it.category, it.ep));
+    const subE = getSubFor(result.lieferant);
+    ((subE && subE.tarife) || []).forEach(t => addK(t.category, t.preis));
+    if(result.lieferant) (DB.invoices||[]).forEach(o => { if(o.lieferant && sameSupplier(o.lieferant, result.lieferant)) (o.items||[]).forEach(it => addK(it.category, it.ep)); });
+    result.items.forEach(it => {
+      if(it.category !== "Elemente" || num(it.ep) == null) return;
+      const s0 = known.get((+num(it.ep)).toFixed(2));
+      if(s0 && s0.size === 1){ it.category = [...s0][0]; it.katAusPreis = true; }
+    });
+  }
   // Duofix pauschal (1.00) mit Aufstellung "2x 1 App. / 3x 2 App." oder "80 App." -> Anzahl Apparate
   result.items.forEach(it => {
     if(it.category !== "Duofix" || num(it.menge) !== 1) return;
@@ -1881,6 +1907,7 @@ function rnrCandidates(text, lieferant){
   for(const mm of text.matchAll(new RegExp("\\bRechnung[ \\t]*[:#]?[ \\t]+" + RNR_VAL, "gi"))) add(mm[1], "Rechnung");
   for(const mm of text.matchAll(new RegExp("\\b(?:Beleg|Faktura|Invoice|Rg)\\s*[-.]?\\s*(?:Nr|Nummer|No)\\.?\\s*[:#]?\\s*" + RNR_VAL, "gi"))) add(mm[1], "Beleg");
   for(const mm of text.matchAll(/(?:^|\s)Nummer\s*:\s*([A-Z]{1,4}-?\d{4,})/gm)) add(mm[1], "Nummer");
+  for(const mm of text.matchAll(/(?:^|\s)Nummer[ \t]+([A-Z]{1,4}-?\d{4,})\b/gm)) add(mm[1], "Nummer");   // "Dokumentdatum 07.12.2026 Nummer RG5001027"
   // 3) Nummer in der Zeile unter einer Kopfzeile "Rechnung Nr. | Datum | …"
   lines.forEach((l, i)=>{
     if(!/\brechnung(s?\s*[-.]?\s*(nr|nummer))?\b/i.test(l) || !lines[i+1]) return;
@@ -4635,7 +4662,7 @@ const C39 = { "0":"nnnwwnwnn","1":"wnnwnnnnw","2":"nnwwnnnnw","3":"wnwwnnnnn","4
 function barcodeCode(nr){ return "000" + String(nr); }
 function barcodeSvg(nr){
   const code = "*" + barcodeCode(nr) + "*";
-  const N = 2, W = 5, H = 64;               // Modulbreiten (Verhaeltnis 1:2.5, gut lesbar)
+  const N = 2, W = 5, H = 94;               // Modulbreiten 1:2.5 und Hoehe wie der Rollen-Sticker
   let x = 10, bars = "";
   for(let c = 0; c < code.length; c++){
     const p = C39[code[c]]; if(!p) continue;
@@ -4647,9 +4674,9 @@ function barcodeSvg(nr){
     x += N;                                  // Zeichenabstand
   }
   const total = x + 8;
-  return `<svg class="pbarcode" viewBox="0 0 ${total} ${H + 30}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;display:block;background:#fff;">
+  return `<svg class="pbarcode" viewBox="0 0 ${total} ${H + 44}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;display:block;background:#fff;">
     <g fill="#000">${bars}</g>
-    <text x="${total/2}" y="${H + 25}" text-anchor="middle" font-family="'Times New Roman', Times, serif" font-weight="700" font-size="26" fill="#000">${escapeHtml(String(nr))}</text></svg>`;
+    <text x="${total/2}" y="${H + 37}" text-anchor="middle" font-family="'Times New Roman', Times, serif" font-weight="700" font-size="38" letter-spacing="1" fill="#000">${escapeHtml(String(nr))}</text></svg>`;
 }
 function barcodeCfg(){
   const b = (DB.settings && DB.settings.barcode) || {};
@@ -6451,7 +6478,7 @@ function auditInvoicesRaw(){
   DB.invoices.forEach(i => {
     if(done.has(i.id) || seen.has(i.id) || i.doppelOk || !(num(i.total) > 0)) return;
     const g = [i, ...DB.invoices.filter(o => o.id !== i.id && !o.doppelOk && !seen.has(o.id) && sameSupplier(o.lieferant, i.lieferant)
-      && num(o.total) != null && Math.abs(+o.total - +i.total) < 0.01 && sameObjekt(o, i))];
+      && num(o.total) != null && Math.abs(+o.total - +i.total) < 0.01 && sameObjekt(o, i) && !andereRechnung(o, i))];
     if(g.length > 1){ res.doppeltBetrag.push(g); g.forEach(x => done.add(x.id)); }
   });
   res.stTxt = stTxt;
@@ -7348,6 +7375,15 @@ function doppelteVon(inv){
   if(inv && inv.id && DB.invoices.some(i => i === inv)) return memoVer("dop:" + inv.id, ()=> doppelteVonRaw(inv));
   return doppelteVonRaw(inv);
 }
+// Gleicher Betrag ist KEINE Doppelrechnung, wenn Rechnungsnr. UND Auftragsnr./Objekt verschieden sind
+function andereRechnung(a, b){
+  const na = cleanRnr(a.rechnungsnr).toLowerCase(), nb = cleanRnr(b.rechnungsnr).toLowerCase();
+  if(!na || !nb || na === nb) return false;
+  const ka = extNums(a.auftragsnummer), kb = extNums(b.auftragsnummer);
+  if(ka.length && kb.length) return !ka.some(x => kb.includes(x));
+  const oa = stripHaus(a.objekt||"").toLowerCase().trim(), ob = stripHaus(b.objekt||"").toLowerCase().trim();
+  return !!(oa && ob && scoreAddress(oa, ob) < 0.5);
+}
 function doppelteVonRaw(inv){
   const nr = cleanRnr(inv.rechnungsnr).toLowerCase();
   const pid = inv.projectId;
@@ -7355,7 +7391,7 @@ function doppelteVonRaw(inv){
     && !(o.sammel && inv.sammel && o.sammel.teil !== inv.sammel.teil)
     && ( (nr && cleanRnr(o.rechnungsnr).toLowerCase() === nr)
       || (num(o.total) != null && num(inv.total) != null && Math.abs(+o.total - +inv.total) < 0.01 && +inv.total > 0
-          && sameObjekt(o, inv)) ));
+          && sameObjekt(o, inv) && !andereRechnung(o, inv)) ));
 }
 function findExistingInvoice(parsed){
   const nr = cleanRnr(parsed.rechnungsnr).toLowerCase();
