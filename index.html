@@ -91,13 +91,30 @@
     return extApps[src.key];
   }
   window.extern = {
+    // Auftraege im PE-KALENDER als abgerechnet eintragen (an) oder wieder oeffnen. Liefert die Ids, die wirklich geaendert wurden.
+    async kalAbrechnen(teamId, ids, reNr, an){
+      const d = await extDb(EXT_SOURCES.find(x => x.key === "kalender")), at = new Date().toISOString();
+      return runTransaction(d, async t => {
+        const refs = ids.map(id => doc(d, "teams_cal_" + teamId, id)), snaps = [];
+        for(const ref of refs) snaps.push(await t.get(ref));
+        const fertig = [];
+        snaps.forEach((x, i) => {
+          const e = x.exists() ? x.data() : null; if(!e) return;
+          if(an ? (e.isBilled || e.monteurBilled || e.isDone !== true) : !(e.reFreigabe === "Rechnungstool" && e.reNr === reNr)) return;
+          t.update(refs[i], an ? { isBilled: true, billedAt: at, monteurBilled: true, monteurBilledAt: at, reNr, reFreigabe: "Rechnungstool" }
+            : { isBilled: false, billedAt: null, monteurBilled: false, monteurBilledAt: null, reNr: null, reFreigabe: null });
+          fertig.push(ids[i]);
+        });
+        return fertig;
+      });
+    },
     // Gruppen mit eingeschalteter Rechnungskontrolle im PE-KALENDER, immer frisch vom Server
     async loadKontrolle(){
       const d = await extDb(EXT_SOURCES.find(x => x.key === "kalender"));
       const teams = (await getDocsFromServer(collection(d, "teams_config"))).docs.map(t => ({ ...t.data(), id: t.id }));
       return Promise.all(teams.filter(t => t.rechnungskontrolle === true).map(async t => ({
-        name: t.name || t.id,
-        auftraege: (await getDocsFromServer(collection(d, "teams_cal_" + t.id))).docs.map(x => { const e = x.data() || {}; return {
+        id: t.id, name: t.name || t.id,
+        auftraege: (await getDocsFromServer(collection(d, "teams_cal_" + t.id))).docs.map(x => { const e = x.data() || {}; return { id: x.id,
           kunde: e.customer || "", adresse: e.address || "", auftragsNr: String(e.auftragsNr || ""), datum: e.deliveryDate || "",
           erledigt: e.isDone === true, abgerechnet: !!(e.isBilled || e.monteurBilled), freigegeben: e.isBilled === true,
           abgerechnetAm: e.billedAt || e.monteurBilledAt || "", reNr: e.reNr || "", reFreigabe: e.reFreigabe || "" }; })
@@ -717,6 +734,7 @@ async function saveInvoice(inv){
   try{ await window.fb.setDocMerge("invoices", id, data); }
   catch(err){ showSaveError(err); throw err; }
   await kalNachAenderung(inv);
+  kalBuchen(inv).catch(e => console.warn("PE-KALENDER:", e));   // nicht warten: Freigeben soll sofort reagieren
 }
 async function createProject(data){
   return await window.fb.addDoc("projects", { ...data, createdBy: currentUser.uid, createdAt: window.fb.serverTimestamp() });
@@ -4322,7 +4340,7 @@ function outlierFor(inv, it){
 function checkInvoice(inv){
   if(!inv || !inv.id || !DB.invoices.includes(inv)) return checkInvoiceRaw(inv);
   const fp = [inv.projectId, inv.haus, inv.total, inv.rechnungsnr, inv.lieferant, inv.datum, inv.ohneAB, inv.doppelOk, inv.weiterVerrechnen, inv.auftragsnummer,
-    inv.pruefung && inv.pruefung.status, (inv.quittiert||[]).length, JSON.stringify(inv.items||[]), JSON.stringify(inv.ausmass||null), inv.abklaerung && inv.abklaerung.aktiv, inv.kalCheck && inv.kalCheck.status + inv.kalCheck.text].join("|");
+    inv.pruefung && inv.pruefung.status, (inv.quittiert||[]).length, JSON.stringify(inv.items||[]), JSON.stringify(inv.ausmass||null), inv.abklaerung && inv.abklaerung.aktiv, inv.kalCheck && inv.kalCheck.status + inv.kalCheck.text, JSON.stringify(inv.kalGebucht||null)].join("|");
   return memoVer("chk:" + inv.id + ":" + fp, ()=> checkInvoiceRaw(inv)).slice();
 }
 function checkInvoiceRaw(inv){
@@ -4334,6 +4352,7 @@ function checkInvoiceRaw(inv){
 
   // --- Abgleich mit der Rechnungskontrolle im PE-KALENDER ---
   if(inv.kalCheck) f.push({ level: { ok:"ok", nein:"danger" }[inv.kalCheck.status] || "warn", code:"kalender", text: inv.kalCheck.text });
+  if(inv.kalGebucht && (inv.kalGebucht.ids || []).length) f.push({ level:"ok", code:"kalender", text:`Im PE-KALENDER als abgerechnet eingetragen (${inv.kalGebucht.ids.length === 1 ? "1 Termin" : inv.kalGebucht.ids.length + " Termine"}).` });
 
   // --- Doppelte Rechnung ---
   const sameLief = o => String(o.lieferant||"").toLowerCase()===String(inv.lieferant||"").toLowerCase();
@@ -5186,12 +5205,13 @@ function kalAbgleich(inv, team, raw){
       return { n, s: ohneNr.length ? "warn" : "nein", fehlt: true, t: `Auftrag ${n} steht bei ${team.name} nicht im PE-KALENDER.${hilfe}` };
     }
     const app = weg.find(x => gleicheRe(x.reNr));
+    if(app && app.reFreigabe === "Rechnungstool") return { n, s: "ok", t: `Auftrag ${n} ist mit dieser Rechnung im PE-KALENDER abgerechnet` };
     if(app) return { n, s: "ok", t: `Auftrag ${n}: von der Gruppe eingereicht (${app.reFreigabe}), ${app.freigegeben ? "freigegeben" : "wartet auf Freigabe im PE-KALENDER"}` };
     const andere = DB.invoices.filter(o => o.id !== inv.id && isActiveInvoice(o) && o.kalCheck && (o.kalCheck.nrs || []).includes(n) && !gleicheRe(o.rechnungsnr) && sameSupplier(o.lieferant, inv.lieferant));
     if(frei.length && andere.length >= frei.length + weg.length) return { n, s: "nein", t: `Für Auftrag ${n} liegt schon Rechnung ${andere[0].rechnungsnr || "ohne Nr."} vom ${andere[0].datum || "?"} vor` };
     if(frei.length && (weg.length || andere.length)) return { n, s: "warn", t: `Auftrag ${n} ist ${weg.length ? `${weg.length}× schon abgerechnet und ` : ""}${frei.length}× noch offen${andere.length ? `, dazu liegt schon Rechnung ${andere[0].rechnungsnr || "ohne Nr."} vor` : ""}` };
-    if(frei.length) return { n, s: "ok", t: `Auftrag ${n} ist erledigt und noch nicht abgerechnet (${frei[0].kunde || frei[0].adresse}, ${tagCH(frei[0].datum)})` };
-    if(weg.length){ const w = weg.find(x => x.reNr) || weg[0]; return { n, s: "nein", t: `Auftrag ${n} ist schon abgerechnet${w.reNr ? ` mit Rechnung ${w.reNr} (${w.reFreigabe})` : w.abgerechnetAm ? `, eingetragen am ${tagCH(w.abgerechnetAm)}` : ""}` }; }
+    if(frei.length) return { n, s: "ok", t: `Auftrag ${n} ist erledigt und noch nicht abgerechnet (${frei[0].kunde || frei[0].adresse}, ${frei.map(x => tagCH(x.datum)).join(" und ")})` };
+    if(weg.length){ const w = weg.find(x => x.reNr) || weg[0]; return { n, s: "nein", t: `Auftrag ${n} ist schon abgerechnet${w.reNr ? ` mit Rechnung ${w.reNr}${w.reFreigabe && w.reFreigabe !== "Rechnungstool" ? ` (${w.reFreigabe})` : ""}` : w.abgerechnetAm ? `, eingetragen am ${tagCH(w.abgerechnetAm)}` : ""}` }; }
     return { n, s: "warn", t: `Auftrag ${n} ist im PE-KALENDER noch nicht als erledigt gemeldet (Termin ${tagCH(e[0].datum) || "unbekannt"})` };
   });
   // Nummern, die nur irgendwo im Text stehen und niemand kennt, sind oft AB- oder Kundennummern: nur nachfragen
@@ -5227,12 +5247,51 @@ async function kalNachAenderung(inv){
   await ladeKontrolle();
   await kalPruefen(inv);
 }
+// Freigegeben -> Auftraege im PE-KALENDER abgerechnet (verschwinden aus "Zu pruefen"). Freigabe zurueckgenommen -> wieder offen.
+// kalGebucht = { teamId, ids, reNr, offen }; offen = konnte noch nicht (ganz) eingetragen werden, wird spaeter nachgeholt.
+// Loeschen einer Rechnung oeffnet die Auftraege bewusst NICHT wieder, sonst koennten sie nochmals verrechnet werden.
+let kalBuchLauf = Promise.resolve();
+function kalBuchen(inv, nachholen){ const p = kalBuchLauf.then(()=> kalBuchenJetzt(inv, nachholen)); kalBuchLauf = p.catch(()=>{}); return p; }
+async function kalBuchenJetzt(inv, nachholen){
+  inv = (inv && DB.invoices.find(i => i.id === inv.id)) || inv;   // neuester Stand, falls inzwischen umentschieden wurde
+  const pr = (inv && inv.pruefung) || {}, g = inv && inv.kalGebucht, frei = pr.status === "ok";
+  const speichern = async neu => { inv.kalGebucht = neu; bumpData(); try{ await window.fb.setDocMerge("invoices", inv.id, { kalGebucht: neu }); }catch(err){ showSaveError(err); } };
+  if(!inv || (frei ? (g && !(g.offen && nachholen)) : !g)) return;
+  const reNr = String(inv.rechnungsnr || "ohne Nr.");
+  if(!frei){
+    const teil = DB.invoices.some(o => o.id !== inv.id && o.pruefung && o.pruefung.status === "ok" && o.kalGebucht && String(o.rechnungsnr || "ohne Nr.") === g.reNr && sameSupplier(o.lieferant, inv.lieferant));
+    try{
+      const ids = (g.ids || []).length && !teil ? await window.extern.kalAbrechnen(g.teamId, g.ids, g.reNr, false) : [];
+      await speichern(null);
+      if(ids.length) toast(`📅 ${ids.length === 1 ? "Der Auftrag ist" : ids.length + " Aufträge sind"} im PE-KALENDER wieder offen.`);
+    }catch(e){ console.warn("PE-KALENDER:", e); toast("⚠ PE-KALENDER nicht erreichbar: Der Auftrag ist dort noch als abgerechnet eingetragen."); }
+    return;
+  }
+  // Rechnungen von frueher nur, wenn sie gerade eben freigegeben wurden
+  if(!inv.kalCheck && !(kontrollTeam(inv.lieferant) && String(pr.at || "").startsWith(new Date().toLocaleDateString("de-CH")))) return;
+  if(inv.kalCheck && inv.kalCheck.status !== "fehler" && !kontrollTeam(inv.lieferant)) return;
+  await ladeKontrolle();
+  if(KONTROLLE.fehler){ await speichern({ teamId: "", ids: [], reNr, offen: true }); toast("⚠ PE-KALENDER nicht erreichbar: Der Auftrag wird beim nächsten Öffnen dort abgerechnet."); return; }
+  if(!inv.kalCheck || inv.kalCheck.status === "fehler") await kalPruefen(inv);
+  const team = kontrollTeam(inv.lieferant), nrs = (inv.kalCheck && inv.kalCheck.nrs) || [];
+  if(!team) return;
+  const dazu = team.auftraege.filter(e => !e.abgerechnet && extNums(e.auftragsNr).some(n => nrs.includes(n)));
+  const ids = dazu.filter(e => e.erledigt).map(e => e.id).slice(0, 200);
+  try{
+    const neu = ids.length ? await window.extern.kalAbrechnen(team.id, ids, reNr, true) : [];
+    await speichern({ teamId: team.id, ids: Array.from(new Set([...((g && g.ids) || []), ...neu])), reNr, offen: dazu.some(e => !e.erledigt) && !neu.length });
+    if(neu.length) toast(`📅 ${neu.length === 1 ? "Auftrag" : neu.length + " Termine"} im PE-KALENDER als abgerechnet eingetragen.`);
+    ladeKontrolle();
+  }catch(e){ console.warn("PE-KALENDER:", e); await speichern({ teamId: team.id, ids: (g && g.ids) || [], reNr, offen: true }); toast("⚠ PE-KALENDER nicht erreichbar: Der Auftrag wird beim nächsten Öffnen dort abgerechnet."); }
+}
 // Einmal pro Sitzung: offene Hinweise ("noch nicht erledigt", "nicht erreichbar") nachpruefen
 async function kalNachpruefen(){
   const L = DB.invoices.filter(i => i.kalCheck && (i.kalCheck.status === "warn" || i.kalCheck.status === "fehler") && !invDecided(i));
-  if(!L.length) return;
+  const B = DB.invoices.filter(i => i.kalGebucht && i.kalGebucht.offen && i.pruefung && i.pruefung.status === "ok");
+  if(!L.length && !B.length) return;
   await ladeKontrolle(); if(KONTROLLE.fehler) return;
   for(const i of L) await kalPruefen(i, { nurBesser: true });
+  for(const i of B) await kalBuchen(i, true);
 }
 function kalAlarmHtml(inv){
   const k = inv.kalCheck; if(!k || k.status === "ok") return "";
