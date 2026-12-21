@@ -2256,7 +2256,7 @@ async function handleFiles(fileList){
 
   // Bei vielen Dateien: kompakte Ergebnisliste statt grosser Karten
   uploadCompact = files.length > 2;
-  uploadNeu = [];
+  uploadNeu = []; uploadAlt = [];
   const startedAt = Date.now();
   const progEl = document.getElementById("uploadProgress");
   let filesDone = 0;
@@ -2338,7 +2338,7 @@ async function handleFiles(fileList){
             appendDuplicateCard(existing, file.name);
           }
           if(existing.pruefung && existing.pruefung.status === "beanstandet"){
-            statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(existing, parsed.total));
+            statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(existing, parsed.total)); uploadAlt.push(existing.id);
             toast(`⚠ ${existing.rechnungsnr}: diese Rechnung wurde bereits beanstandet!`);
           }
           continue;
@@ -2354,7 +2354,7 @@ async function handleFiles(fileList){
             toast("⚠ Mögliche Doppelrechnung – bitte prüfen!");
           } }
         { const alt = beanstandetFrueher(parsed);
-          if(alt){ statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(alt, parsed.total)); toast(`⚠ ${alt.rechnungsnr}: wurde bereits beanstandet!`); } }
+          if(alt){ uploadAlt.push(alt.id); statusEl.insertAdjacentHTML("beforeend", beanWarnHtml(alt, parsed.total)); toast(`⚠ ${alt.rechnungsnr}: wurde bereits beanstandet!`); } }
         await appendReviewCard(parsed);
       }
       if(dupInfo.length) statusEl.insertAdjacentHTML("beforeend", `<div class="flag" style="margin-top:4px;">${dupInfo.map(escapeHtml).join("<br>")}</div>`);
@@ -2371,10 +2371,11 @@ async function handleFiles(fileList){
   const secs = Math.round((Date.now() - startedAt) / 1000);
   if(progEl) progEl.innerHTML = `<div class="fd ok" style="font-size:13px;">✓ ${files.length} Datei(en) in ${secs} s verarbeitet. Weiter mit <a href="#" id="goCheck"><b>② Prüfen</b></a>.</div>`;
   { const neu = uploadNeu.map(id => DB.invoices.find(x => x.id === id)).filter(Boolean), name = files.length === 1 ? files[0].name : "Upload";
-    const mitHinweis = neu.filter(i => beanPunkte(i).length), kalOffen = neu.filter(kalIgnorierbar);
+    const alt = uploadAlt.filter((id, k, a) => a.indexOf(id) === k && !uploadNeu.includes(id)).map(id => DB.invoices.find(x => x.id === id)).filter(Boolean);
+    const mitHinweis = [...neu, ...alt].filter(hatHinweis), kalOffen = neu.filter(kalIgnorierbar);
     if(progEl && (mitHinweis.length || kalOffen.length)){
       progEl.insertAdjacentHTML("beforeend", `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">${mitHinweis.length ? `<button class="small primary" id="upPdf">📄 Alle Hinweise als PDF für den Sub (${mitHinweis.length})</button>` : ""}${kalOffen.length ? `<button class="small" id="upKalIgn" title="Z.B. bei alten Rechnungen. Gilt nur für diesen Upload.">📅 Kalender-Prüfung nur für diesen Upload aufheben (${kalOffen.length})</button>` : ""}</div>`);
-      const bp = document.getElementById("upPdf"); if(bp) bp.addEventListener("click", ()=> hinweisePdf(neu, name));
+      const bp = document.getElementById("upPdf"); if(bp) bp.addEventListener("click", ()=> hinweisePdf([...neu, ...alt], name));
       const bk = document.getElementById("upKalIgn"); if(bk) bk.addEventListener("click", async ()=>{ if(await kalIgnorierenFragen(neu, "aus diesem Upload")){ bk.disabled = true; bk.textContent = "📅 Kalender-Prüfung für diesen Upload aufgehoben"; } });
     } }
   const gc = document.getElementById("goCheck");
@@ -5176,6 +5177,7 @@ const KAL_AUTO = "PE-KALENDER-Abgleich";
 let KONTROLLE = { teams: [], at: 0, fehler: "" };
 const kalNeu = new Set();   // in dieser Sitzung hochgeladene Rechnungen
 let uploadNeu = [];          // Rechnungen des letzten Uploads
+let uploadAlt = [];          // dabei getroffene, schon beanstandete Rechnungen
 let kontrolleLauf = null;
 function ladeKontrolle(){
   if(!kontrolleLauf) kontrolleLauf = (async ()=>{
@@ -5349,8 +5351,17 @@ async function kalIgnorierenFragen(invs, wo){
 // Alle Pruefhinweise als PDF-Brief an den Sub. Vorher waehlbar: ganze Rechnungen oder einzelne Meldungen abwaehlen,
 // eigene Bemerkung dazu. Die Auswahl wird nicht an der Rechnung gespeichert.
 const HINWEIS_EINLEITUNG = "Sehr geehrte Damen und Herren\n\nBei der Prüfung der folgenden Rechnungen sind uns diese Punkte aufgefallen. Wir bitten Sie, die Punkte zu prüfen und uns die Rechnungen wo nötig korrigiert bzw. mit einer Gutschrift zuzustellen.";
+const istBeanstandet = i => !!(i && i.pruefung && i.pruefung.status === "beanstandet");
+function hinweisPunkte(i){
+  const eigen = String(i.beanstandungText || "").split("\n").map(x => pdfSafe(x.replace(/^\s*[-–•]\s*/, ""))).filter(Boolean);
+  const alle = [...eigen, ...beanPunkte(i).filter(t => !eigen.includes(t))];
+  if(istBeanstandet(i)) alle.unshift("Diese Rechnung ist beanstandet und wird von uns so nicht anerkannt.");
+  return alle;
+}
+const hatHinweis = i => hinweisPunkte(i).length > 0 || !!String((i.pruefung && i.pruefung.kommentar) || "").trim();
 function hinweisePdf(invs, name){
-  const L = invs.map(i => ({ i, p: beanPunkte(i) })).filter(x => x.p.length);
+  invs = invs.filter((x, k) => invs.findIndex(y => y.id === x.id) === k);
+  const L = invs.filter(hatHinweis).map(i => ({ i, p: hinweisPunkte(i) })).sort((a, b) => istBeanstandet(b.i) - istBeanstandet(a.i));
   if(!L.length){ toast("Keine Hinweise für den Subunternehmer."); return; }
   const datei = `Pruefhinweise_${String(name || "Upload").replace(/\.pdf$/i, "").replace(/[^\w.-]+/g, "_")}_${new Date().toISOString().slice(0,10)}.pdf`;
   showModal(`<h2>📄 Hinweise als PDF für den Sub</h2>
@@ -5360,9 +5371,9 @@ function hinweisePdf(invs, name){
     <div style="max-height:52vh;overflow:auto;">${L.map(({ i, p }) => `
       <div class="card" style="padding:10px 12px;margin-bottom:8px;" data-hwk="${i.id}">
         <label style="display:flex;gap:8px;align-items:center;cursor:pointer;"><input type="checkbox" data-hr="${i.id}" checked>
-          <b>${escapeHtml(i.lieferant || "")} · ${escapeHtml(i.rechnungsnr || "ohne Nr.")}</b><span class="muted" style="font-size:12px;">${i.total != null ? "CHF " + formatCHF(+i.total) : ""}</span></label>
+          <b>${escapeHtml(i.lieferant || "")} · ${escapeHtml(i.rechnungsnr || "ohne Nr.")}</b>${istBeanstandet(i) ? `<span style="background:#dc2626;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700;">BEANSTANDET</span>` : ""}<span class="muted" style="font-size:12px;">${i.total != null ? "CHF " + formatCHF(+i.total) : ""}</span></label>
         ${p.map((t, k) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0 0 24px;cursor:pointer;font-size:13.5px;"><input type="checkbox" data-hp="${i.id}" data-k="${k}" checked style="margin-top:3px;"><span>${escapeHtml(t)}</span></label>`).join("")}
-        <input type="text" data-hb="${i.id}" placeholder="Eigene Bemerkung (optional)" style="width:calc(100% - 24px);margin:6px 0 0 24px;">
+        <input type="text" data-hb="${i.id}" value="${escapeAttr((i.pruefung && i.pruefung.kommentar) || "")}" placeholder="Eigene Bemerkung (optional)" style="width:calc(100% - 24px);margin:6px 0 0 24px;">
       </div>`).join("")}</div>
     <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:10px;"><span class="muted" id="hwZahl" style="font-size:13px;"></span><button id="hwCancel">Abbrechen</button><button class="primary" id="hwGo">📄 PDF erstellen</button></div>`, "wide");
   const q = s => Array.from(document.querySelectorAll(s));
@@ -5831,7 +5842,7 @@ function renderPruefPanel(el, getInv){
           <button class="small ${st==="beanstandet"?"st-bad":"danger"}" data-ps="beanstandet">✗ Beanstanden</button>
           <button class="small" data-ps="offen" ${st==="offen"?"disabled":""}>↺ Offen</button>
           ${inv.kalCheck || kontrollTeam(inv.lieferant) ? `<button class="small" data-kalcheck title="Steht der Auftrag im PE-KALENDER als erledigt und noch nicht abgerechnet?">📅 Mit PE-KALENDER abgleichen</button>` : ""}
-          ${(()=>{ const g = dateiGruppe(inv), ko = g.filter(kalIgnorierbar).length; return (ko ? `<button class="small" data-kalign title="Z.B. bei alten Rechnungen: gilt nur für die Rechnungen aus dieser Datei">📅 Kalender-Prüfung für diese Datei aufheben (${ko})</button>` : "") + (g.length > 1 && g.some(i => beanPunkte(i).length) ? `<button class="small" data-dateipdf title="${escapeAttr(inv.filename || "")}">📄 Hinweise der ganzen Datei als PDF (${g.length} Rechnungen)</button>` : ""); })()}
+          ${(()=>{ const g = dateiGruppe(inv), ko = g.filter(kalIgnorierbar).length; return (ko ? `<button class="small" data-kalign title="Z.B. bei alten Rechnungen: gilt nur für die Rechnungen aus dieser Datei">📅 Kalender-Prüfung für diese Datei aufheben (${ko})</button>` : "") + (g.length > 1 && g.some(hatHinweis) ? `<button class="small" data-dateipdf title="${escapeAttr(inv.filename || "")}">📄 Hinweise der ganzen Datei als PDF (${g.length} Rechnungen)</button>` : ""); })()}
           <button class="small" data-copybean>📋 Beanstandung kopieren</button>
           ${inv.pruefung && inv.pruefung.status==="beanstandet" ? `<button class="small" data-beanone>📄 Als PDF</button>` : ""}
           ${(inv.duplikatVersuche||[]).length ? dupButtonsHtml(inv.id) : ""}
