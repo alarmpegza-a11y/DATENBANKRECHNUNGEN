@@ -2256,6 +2256,7 @@ async function handleFiles(fileList){
 
   // Bei vielen Dateien: kompakte Ergebnisliste statt grosser Karten
   uploadCompact = files.length > 2;
+  uploadNeu = [];
   const startedAt = Date.now();
   const progEl = document.getElementById("uploadProgress");
   let filesDone = 0;
@@ -2369,6 +2370,13 @@ async function handleFiles(fileList){
   for(const id of kalNeu){ const i = DB.invoices.find(x => x.id === id); if(i && i.kalCheck && i.kalCheck.key !== kalKey(i)) await kalNachAenderung(i); }
   const secs = Math.round((Date.now() - startedAt) / 1000);
   if(progEl) progEl.innerHTML = `<div class="fd ok" style="font-size:13px;">✓ ${files.length} Datei(en) in ${secs} s verarbeitet. Weiter mit <a href="#" id="goCheck"><b>② Prüfen</b></a>.</div>`;
+  { const neu = uploadNeu.map(id => DB.invoices.find(x => x.id === id)).filter(Boolean), name = files.length === 1 ? files[0].name : "Upload";
+    const mitHinweis = neu.filter(i => beanPunkte(i).length), kalOffen = neu.filter(kalIgnorierbar);
+    if(progEl && (mitHinweis.length || kalOffen.length)){
+      progEl.insertAdjacentHTML("beforeend", `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">${mitHinweis.length ? `<button class="small primary" id="upPdf">📄 Alle Hinweise als PDF für den Sub (${mitHinweis.length})</button>` : ""}${kalOffen.length ? `<button class="small" id="upKalIgn" title="Z.B. bei alten Rechnungen. Gilt nur für diesen Upload.">📅 Kalender-Prüfung nur für diesen Upload aufheben (${kalOffen.length})</button>` : ""}</div>`);
+      const bp = document.getElementById("upPdf"); if(bp) bp.addEventListener("click", ()=> hinweisePdf(neu, name));
+      const bk = document.getElementById("upKalIgn"); if(bk) bk.addEventListener("click", async ()=>{ if(await kalIgnorierenFragen(neu, "aus diesem Upload")){ bk.disabled = true; bk.textContent = "📅 Kalender-Prüfung für diesen Upload aufgehoben"; } });
+    } }
   const gc = document.getElementById("goCheck");
   if(gc) gc.addEventListener("click", e=>{ e.preventDefault(); navStack = []; currentView = "check"; render(); });
   updateBadges();
@@ -2414,7 +2422,7 @@ async function appendReviewCard(parsed){
   if(!DB.invoices.some(i=>i.id===invoiceId)) DB.invoices.push(invoice);
 
   // Steht der Auftrag im PE-KALENDER als erledigt und noch nicht abgerechnet?
-  kalNeu.add(invoiceId);
+  kalNeu.add(invoiceId); uploadNeu.push(invoiceId);
   { const gespeichert = DB.invoices.find(i=>i.id===invoiceId) || invoice;
     const k = await kalPruefen(gespeichert);
     if(gespeichert !== invoice && k) Object.assign(invoice, { kalCheck: gespeichert.kalCheck, pruefung: gespeichert.pruefung });
@@ -4340,7 +4348,7 @@ function outlierFor(inv, it){
 function checkInvoice(inv){
   if(!inv || !inv.id || !DB.invoices.includes(inv)) return checkInvoiceRaw(inv);
   const fp = [inv.projectId, inv.haus, inv.total, inv.rechnungsnr, inv.lieferant, inv.datum, inv.ohneAB, inv.doppelOk, inv.weiterVerrechnen, inv.auftragsnummer,
-    inv.pruefung && inv.pruefung.status, (inv.quittiert||[]).length, JSON.stringify(inv.items||[]), JSON.stringify(inv.ausmass||null), inv.abklaerung && inv.abklaerung.aktiv, inv.kalCheck && inv.kalCheck.status + inv.kalCheck.text, JSON.stringify(inv.kalGebucht||null)].join("|");
+    inv.pruefung && inv.pruefung.status, (inv.quittiert||[]).length, JSON.stringify(inv.items||[]), JSON.stringify(inv.ausmass||null), inv.abklaerung && inv.abklaerung.aktiv, inv.kalCheck && inv.kalCheck.status + inv.kalCheck.text + !!inv.kalCheck.ignoriert, JSON.stringify(inv.kalGebucht||null)].join("|");
   return memoVer("chk:" + inv.id + ":" + fp, ()=> checkInvoiceRaw(inv)).slice();
 }
 function checkInvoiceRaw(inv){
@@ -4351,7 +4359,9 @@ function checkInvoiceRaw(inv){
   const items = inv.items || [];
 
   // --- Abgleich mit der Rechnungskontrolle im PE-KALENDER ---
-  if(inv.kalCheck) f.push({ level: { ok:"ok", nein:"danger" }[inv.kalCheck.status] || "warn", code:"kalender", text: inv.kalCheck.text });
+  if(inv.kalCheck) f.push(inv.kalCheck.ignoriert
+    ? { level:"info", code:"kalender", text:`📅 PE-KALENDER-Prüfung für diese Rechnung aufgehoben (${inv.kalCheck.ignoriert.am}${inv.kalCheck.ignoriert.von ? ", " + nameFromEmail(inv.kalCheck.ignoriert.von) : ""}).` }
+    : { level: { ok:"ok", nein:"danger" }[inv.kalCheck.status] || "warn", code:"kalender", text: kalText(inv.kalCheck.text) });
   if(inv.kalGebucht && (inv.kalGebucht.ids || []).length) f.push({ level:"ok", code:"kalender", text:`Im PE-KALENDER als abgerechnet eingetragen (${inv.kalGebucht.ids.length === 1 ? "1 Termin" : inv.kalGebucht.ids.length + " Termine"}).` });
 
   // --- Doppelte Rechnung ---
@@ -4608,7 +4618,7 @@ function beanPunkte(inv){
   return checkInvoice(inv).filter(x => (x.level==="danger" || x.level==="warn") && x.code !== "ab" && !BEAN_INTERN.test(x.text))
     .map(x => pdfSafe(x.text.replace(/\s*[–-]\s*Bitte[^.]*\.?\s*$/,"").replace(/\s*Bitte\s+„[^“]*“\.?/g,"")));
 }
-async function buildBeanstandungPdf(invs){
+async function buildBeanstandungPdf(invs, opts = {}){
   const jsPDF = await loadJsPdf();
   const doc = new jsPDF({ unit:"mm", format:"a4" });
   const L = 20, W = 170, BOTTOM = 280;
@@ -4633,15 +4643,15 @@ async function buildBeanstandungPdf(invs){
     const s = getSubFor(sub); if(s && s.email){ doc.setFontSize(9); doc.setTextColor(90); doc.text(s.email, L, 53); doc.setTextColor(17); }
     doc.setFontSize(11); doc.text(`Lachen, ${heute}`, L + W, 66, { align:"right" });
     doc.setFont("helvetica","bold"); doc.setFontSize(12);
-    doc.text(`Beanstandung${bySub[sub].length > 1 ? "en" : ""} zu Ihren Rechnungen (${bySub[sub].length})`, L, 78);
+    doc.text(opts.titel ? opts.titel(bySub[sub].length) : `Beanstandung${bySub[sub].length > 1 ? "en" : ""} zu Ihren Rechnungen (${bySub[sub].length})`, L, 78);
     doc.setFont("helvetica","normal"); doc.setFontSize(10.5);
     y = 88;
-    doc.splitTextToSize("Sehr geehrte Damen und Herren\n\nBei der Prüfung der folgenden Rechnungen sind uns Punkte aufgefallen, die wir so nicht anerkennen können. Wir bitten Sie, die Rechnungen zu korrigieren bzw. uns eine Gutschrift zu stellen.", W).forEach(t => { doc.text(t, L, y); y += 5; });
+    doc.splitTextToSize(opts.einleitung ? String(opts.einleitung).replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?/gu, "") : "Sehr geehrte Damen und Herren\n\nBei der Prüfung der folgenden Rechnungen sind uns Punkte aufgefallen, die wir so nicht anerkennen können. Wir bitten Sie, die Rechnungen zu korrigieren bzw. uns eine Gutschrift zu stellen.", W).forEach(t => { doc.text(t, L, y); y += 5; });
     y += 4;
     bySub[sub].forEach((inv, k) => {
       const p = DB.projects.find(x=>x.id===inv.projectId);
       const eigen = String(inv.beanstandungText || "").split("\n").map(x => pdfSafe(x.replace(/^\s*[-–•]\s*/,""))).filter(Boolean);
-      const punkte = eigen.length ? eigen : beanPunkte(inv);
+      const punkte = eigen.length || inv._nurBemerkung ? eigen : beanPunkte(inv);
       const kom = inv.pruefung && inv.pruefung.kommentar ? pdfSafe(inv.pruefung.kommentar) : "";
       need(22);
       doc.setDrawColor(200); doc.line(L, y, L + W, y); y += 6;
@@ -5165,6 +5175,7 @@ function extSearchText(inv, p){ return extFor(inv, p).map(e => [e.kunde, e.adres
 const KAL_AUTO = "PE-KALENDER-Abgleich";
 let KONTROLLE = { teams: [], at: 0, fehler: "" };
 const kalNeu = new Set();   // in dieser Sitzung hochgeladene Rechnungen
+let uploadNeu = [];          // Rechnungen des letzten Uploads
 let kontrolleLauf = null;
 function ladeKontrolle(){
   if(!kontrolleLauf) kontrolleLauf = (async ()=>{
@@ -5216,22 +5227,23 @@ function kalAbgleich(inv, team, raw){
   });
   // Nummern, die nur irgendwo im Text stehen und niemand kennt, sind oft AB- oder Kundennummern: nur nachfragen
   if(einzeln.some(x => !x.fehlt)) einzeln.forEach(x => { if(x.fehlt && !(haupt.includes(x.n) && sicher(x.n) && !einzeln.some(y => y.s === "ok"))) x.s = "warn"; });
-  einzeln.forEach(x => { if(x.s !== "warn" && !sicher(x.n)){ x.s = "warn"; x.t += ". Die Nummer steht nicht lesbar auf der Rechnung, sie kommt von der Adresse"; } });
+  einzeln.forEach(x => { if(x.s !== "warn" && !sicher(x.n)){ x.s = "warn"; x.t += ". Die Auftragsnummer steht nicht auf der Rechnung, das Tool hat sie über die Objektadresse zugeordnet"; } });
   const status = einzeln.some(x => x.s === "nein") ? "nein" : einzeln.some(x => x.s === "warn") ? "warn" : "ok";
   const zeigen = einzeln.filter(x => x.s === status || (status === "nein" && x.s === "warn"));
   return { status, nrs: einzeln.filter(x => !x.fehlt).map(x => x.n), text: zeigen.map(x => x.t.replace(/\.$/, "")).join(". ") + "." };
 }
 const kalKey = inv => [inv.lieferant, inv.auftragsnummer, inv.rechnungsnr].map(x => String(x || "").trim()).join("|");
 // nurBesser = stilles Nachpruefen: nur uebernehmen, wenn jetzt alles stimmt
-async function kalPruefen(inv, { nurBesser = false } = {}){
+async function kalPruefen(inv, { nurBesser = false, erzwingen = false } = {}){
   if(!inv) return null;
+  if(inv.kalCheck && inv.kalCheck.ignoriert && !erzwingen) return inv.kalCheck;
   const team = kontrollTeam(inv.lieferant);
   if(KONTROLLE.fehler && nurBesser) return inv.kalCheck || null;
   let k = KONTROLLE.fehler ? { status: "fehler", nrs: [], text: "PE-KALENDER war nicht erreichbar, der Abgleich fehlt noch." }
     : team ? { ...kalAbgleich(inv, team, inv.rawText), team: team.name } : null;
   if(nurBesser && k && k.status !== "ok" && !(inv.kalCheck && inv.kalCheck.status === "fehler")) return inv.kalCheck;
   if(!k && !inv.kalCheck) return null;
-  if(k){ k.key = kalKey(inv); k.at = new Date().toLocaleString("de-CH"); }
+  if(k){ k.key = kalKey(inv); k.at = new Date().toLocaleString("de-CH"); if(inv.kalCheck && inv.kalCheck.ignoriert) k.ignoriert = null; }   // null, sonst bleibt die Aufhebung beim Zusammenfuehren stehen
   const upd = { kalCheck: k }, pr = inv.pruefung || {}, auto = pr.by === KAL_AUTO;
   if(k && k.status === "nein" && !inv.gedrucktAm && (auto || !pr.by)) upd.pruefung = { ...pr, status: "beanstandet", by: KAL_AUTO, at: k.at };
   else if(auto && pr.status === "beanstandet") upd.pruefung = { status: "offen", kommentar: pr.kommentar || "", by: "", at: "" };
@@ -5243,6 +5255,7 @@ async function kalPruefen(inv, { nurBesser = false } = {}){
 async function kalNachAenderung(inv){
   if(!inv || !(kalNeu.has(inv.id) || inv.kalCheck) || inv.gedrucktAm) return;
   if(inv.pruefung && inv.pruefung.by && inv.pruefung.by !== KAL_AUTO) return;
+  if(inv.kalCheck && inv.kalCheck.ignoriert) return;
   if(inv.kalCheck ? inv.kalCheck.key === kalKey(inv) : !kontrollTeam(inv.lieferant)) return;
   await ladeKontrolle();
   await kalPruefen(inv);
@@ -5269,6 +5282,7 @@ async function kalBuchenJetzt(inv, nachholen){
   }
   // Rechnungen von frueher nur, wenn sie gerade eben freigegeben wurden
   if(!inv.kalCheck && !(kontrollTeam(inv.lieferant) && String(pr.at || "").startsWith(new Date().toLocaleDateString("de-CH")))) return;
+  if(inv.kalCheck && inv.kalCheck.ignoriert) return;   // Pruefung fuer diese Rechnung aufgehoben: nichts im PE-KALENDER eintragen
   if(inv.kalCheck && inv.kalCheck.status !== "fehler" && !kontrollTeam(inv.lieferant)) return;
   await ladeKontrolle();
   if(KONTROLLE.fehler){ await speichern({ teamId: "", ids: [], reNr, offen: true }); toast("⚠ PE-KALENDER nicht erreichbar: Der Auftrag wird beim nächsten Öffnen dort abgerechnet."); return; }
@@ -5286,7 +5300,7 @@ async function kalBuchenJetzt(inv, nachholen){
 }
 // Einmal pro Sitzung: offene Hinweise ("noch nicht erledigt", "nicht erreichbar") nachpruefen
 async function kalNachpruefen(){
-  const L = DB.invoices.filter(i => i.kalCheck && (i.kalCheck.status === "warn" || i.kalCheck.status === "fehler") && !invDecided(i));
+  const L = DB.invoices.filter(i => i.kalCheck && !i.kalCheck.ignoriert && (i.kalCheck.status === "warn" || i.kalCheck.status === "fehler") && !invDecided(i));
   const B = DB.invoices.filter(i => i.kalGebucht && i.kalGebucht.offen && i.pruefung && i.pruefung.status === "ok");
   if(!L.length && !B.length) return;
   await ladeKontrolle(); if(KONTROLLE.fehler) return;
@@ -5294,10 +5308,90 @@ async function kalNachpruefen(){
   for(const i of B) await kalBuchen(i, true);
 }
 function kalAlarmHtml(inv){
-  const k = inv.kalCheck; if(!k || k.status === "ok") return "";
+  const k = inv.kalCheck; if(!k || k.status === "ok" || k.ignoriert) return "";
   return `<div class="fd ${k.status === "nein" ? "danger" : "warn"}" style="margin:8px 0;font-size:13.5px;"><span class="fdi">${k.status === "nein" ? "⛔" : "⚠"}</span><span><b>${k.status === "nein" ? "Rechnung zurückgewiesen" : "Bitte nachsehen"}: ${escapeHtml(inv.lieferant || "")} ${escapeHtml(inv.rechnungsnr || "ohne Nr.")}</b>${inv.total != null ? ` · CHF ${formatCHF(+inv.total)}` : ""}<br>${escapeHtml(k.text)}</span></div>`;
 }
 
+// Aeltere Hinweise mit dem frueheren, unklaren Satz verstaendlich anzeigen
+function kalText(t){ return String(t || "").split("Die Nummer steht nicht lesbar auf der Rechnung, sie kommt von der Adresse").join("Die Auftragsnummer steht nicht auf der Rechnung, das Tool hat sie über die Objektadresse zugeordnet"); }
+// Alle Rechnungen, die aus derselben hochgeladenen PDF-Datei stammen
+function dateiGruppe(inv){
+  if(!inv) return [];
+  const g = DB.invoices.filter(o => inv.pdfId ? o.pdfId === inv.pdfId : (!!inv.filename && o.filename === inv.filename));
+  return g.length ? g : [inv];
+}
+const kalIgnorierbar = i => !!(i && i.kalCheck && i.kalCheck.status !== "ok" && !i.kalCheck.ignoriert && !i.gedrucktAm);
+// Einmalig fuer bestimmte Rechnungen (z.B. alte Rechnungen): Kalender-Pruefung aufheben.
+// Automatisch zurueckgewiesene werden wieder offen, eigene Entscheide bleiben. Fuer neue Uploads bleibt die Pruefung aktiv.
+async function kalIgnorieren(invs){
+  const am = new Date().toLocaleString("de-CH"), von = currentUser ? currentUser.email : "";
+  let n = 0;
+  for(const inv of invs.filter(kalIgnorierbar)){
+    const pr = inv.pruefung || {}, upd = { kalCheck: { ...inv.kalCheck, ignoriert: { am, von } } };
+    if(pr.by === KAL_AUTO && pr.status === "beanstandet") upd.pruefung = { status: "offen", kommentar: pr.kommentar || "", by: "", at: "" };
+    Object.assign(inv, upd); n++;
+    try{ await window.fb.setDocMerge("invoices", inv.id, upd); }catch(err){ showSaveError(err); }
+  }
+  bumpData(); updateBadges();
+  return n;
+}
+async function kalIgnorierenFragen(invs, wo){
+  const L = invs.filter(kalIgnorierbar);
+  if(!L.length){ toast("Hier gibt es keine Kalender-Hinweise zum Aufheben."); return 0; }
+  const weg = L.filter(i => i.pruefung && i.pruefung.by === KAL_AUTO && i.pruefung.status === "beanstandet").length;
+  if(!confirm(`PE-KALENDER-Prüfung für ${L.length} Rechnung${L.length === 1 ? "" : "en"} ${wo} aufheben?\n\n` +
+    `• ${weg} automatisch zurückgewiesene werden wieder „offen“.\n• Die Kalender-Hinweise dieser Rechnungen verschwinden.\n• Bei der Freigabe wird für sie im PE-KALENDER nichts eingetragen.\n\n` +
+    `Gilt nur für diese Rechnungen. Bei jedem neuen Upload prüft das Tool wieder wie gewohnt.`)) return 0;
+  const n = await kalIgnorieren(L);
+  toast(`📅 Kalender-Prüfung für ${n} Rechnung${n === 1 ? "" : "en"} aufgehoben.`);
+  return n;
+}
+// Alle Pruefhinweise als PDF-Brief an den Sub. Vorher waehlbar: ganze Rechnungen oder einzelne Meldungen abwaehlen,
+// eigene Bemerkung dazu. Die Auswahl wird nicht an der Rechnung gespeichert.
+const HINWEIS_EINLEITUNG = "Sehr geehrte Damen und Herren\n\nBei der Prüfung der folgenden Rechnungen sind uns diese Punkte aufgefallen. Wir bitten Sie, die Punkte zu prüfen und uns die Rechnungen wo nötig korrigiert bzw. mit einer Gutschrift zuzustellen.";
+function hinweisePdf(invs, name){
+  const L = invs.map(i => ({ i, p: beanPunkte(i) })).filter(x => x.p.length);
+  if(!L.length){ toast("Keine Hinweise für den Subunternehmer."); return; }
+  const datei = `Pruefhinweise_${String(name || "Upload").replace(/\.pdf$/i, "").replace(/[^\w.-]+/g, "_")}_${new Date().toISOString().slice(0,10)}.pdf`;
+  showModal(`<h2>📄 Hinweise als PDF für den Sub</h2>
+    <p class="subtitle" style="margin-bottom:8px;">Haken weg = kommt nicht ins PDF. Du kannst ganze Rechnungen oder einzelne Meldungen abwählen.</p>
+    <label class="field" style="margin:0 0 8px;"><span>Einleitung im Brief</span><textarea id="hwEin" rows="4" style="width:100%;font:inherit;">${escapeHtml(HINWEIS_EINLEITUNG)}</textarea></label>
+    <div style="display:flex;gap:6px;margin-bottom:6px;"><button class="small" id="hwAlle">Alle wählen</button><button class="small" id="hwKeine">Alle abwählen</button></div>
+    <div style="max-height:52vh;overflow:auto;">${L.map(({ i, p }) => `
+      <div class="card" style="padding:10px 12px;margin-bottom:8px;" data-hwk="${i.id}">
+        <label style="display:flex;gap:8px;align-items:center;cursor:pointer;"><input type="checkbox" data-hr="${i.id}" checked>
+          <b>${escapeHtml(i.lieferant || "")} · ${escapeHtml(i.rechnungsnr || "ohne Nr.")}</b><span class="muted" style="font-size:12px;">${i.total != null ? "CHF " + formatCHF(+i.total) : ""}</span></label>
+        ${p.map((t, k) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0 0 24px;cursor:pointer;font-size:13.5px;"><input type="checkbox" data-hp="${i.id}" data-k="${k}" checked style="margin-top:3px;"><span>${escapeHtml(t)}</span></label>`).join("")}
+        <input type="text" data-hb="${i.id}" placeholder="Eigene Bemerkung (optional)" style="width:calc(100% - 24px);margin:6px 0 0 24px;">
+      </div>`).join("")}</div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:10px;"><span class="muted" id="hwZahl" style="font-size:13px;"></span><button id="hwCancel">Abbrechen</button><button class="primary" id="hwGo">📄 PDF erstellen</button></div>`, "wide");
+  const q = s => Array.from(document.querySelectorAll(s));
+  const auswahl = () => L.map(({ i, p }) => {
+    if(!document.querySelector(`[data-hr="${i.id}"]`).checked) return null;
+    const punkte = p.filter((t, k) => document.querySelector(`[data-hp="${i.id}"][data-k="${k}"]`).checked);
+    const bem = document.querySelector(`[data-hb="${i.id}"]`).value.trim();
+    return punkte.length || bem ? { ...i, beanstandungText: punkte.join("\n"), _nurBemerkung: !punkte.length, pruefung: { ...(i.pruefung || {}), kommentar: bem } } : null;
+  }).filter(Boolean);
+  const zaehlen = () => {
+    L.forEach(({ i }) => { const an = document.querySelector(`[data-hr="${i.id}"]`).checked; q(`[data-hp="${i.id}"]`).forEach(c => c.disabled = !an); const k = document.querySelector(`[data-hwk="${i.id}"]`); if(k) k.style.opacity = an ? "1" : "0.45"; });
+    const n = auswahl().length; document.getElementById("hwZahl").textContent = `${n} Rechnung${n === 1 ? "" : "en"} im PDF`; document.getElementById("hwGo").disabled = !n;
+  };
+  q("[data-hr],[data-hp]").forEach(c => c.addEventListener("change", zaehlen));
+  q("[data-hb]").forEach(c => c.addEventListener("input", zaehlen));
+  document.getElementById("hwAlle").addEventListener("click", () => { q("[data-hr],[data-hp]").forEach(c => c.checked = true); zaehlen(); });
+  document.getElementById("hwKeine").addEventListener("click", () => { q("[data-hr]").forEach(c => c.checked = false); zaehlen(); });
+  document.getElementById("hwCancel").addEventListener("click", closeModal);
+  document.getElementById("hwGo").addEventListener("click", async () => {
+    const wahl = auswahl(), ein = document.getElementById("hwEin").value;
+    if(!wahl.length) return;
+    closeModal(); toast("PDF wird erstellt…");
+    try{
+      const pdf = await buildBeanstandungPdf(wahl, { titel: n => `Prüfhinweise zu Ihren Rechnungen (${n})`, einleitung: ein });
+      downloadBlob(new Blob([pdf], { type: "application/pdf" }), datei);
+    }catch(err){ toast("⚠ PDF konnte nicht erstellt werden: " + (err.message || err)); }
+  });
+  zaehlen();
+}
 /* ============================= KALENDER-SUCHE PRO SUBUNTERNEHMER ============================= */
 let KAL = { sub: "", team: "", q: "", open: true };
 function kalTeams(){
@@ -5737,6 +5831,7 @@ function renderPruefPanel(el, getInv){
           <button class="small ${st==="beanstandet"?"st-bad":"danger"}" data-ps="beanstandet">✗ Beanstanden</button>
           <button class="small" data-ps="offen" ${st==="offen"?"disabled":""}>↺ Offen</button>
           ${inv.kalCheck || kontrollTeam(inv.lieferant) ? `<button class="small" data-kalcheck title="Steht der Auftrag im PE-KALENDER als erledigt und noch nicht abgerechnet?">📅 Mit PE-KALENDER abgleichen</button>` : ""}
+          ${(()=>{ const g = dateiGruppe(inv), ko = g.filter(kalIgnorierbar).length; return (ko ? `<button class="small" data-kalign title="Z.B. bei alten Rechnungen: gilt nur für die Rechnungen aus dieser Datei">📅 Kalender-Prüfung für diese Datei aufheben (${ko})</button>` : "") + (g.length > 1 && g.some(i => beanPunkte(i).length) ? `<button class="small" data-dateipdf title="${escapeAttr(inv.filename || "")}">📄 Hinweise der ganzen Datei als PDF (${g.length} Rechnungen)</button>` : ""); })()}
           <button class="small" data-copybean>📋 Beanstandung kopieren</button>
           ${inv.pruefung && inv.pruefung.status==="beanstandet" ? `<button class="small" data-beanone>📄 Als PDF</button>` : ""}
           ${(inv.duplikatVersuche||[]).length ? dupButtonsHtml(inv.id) : ""}
@@ -5773,12 +5868,16 @@ function renderPruefPanel(el, getInv){
       toast(next==="ok" ? "Rechnung freigegeben." : next==="beanstandet" ? "Rechnung beanstandet – zählt nicht mehr ins Ist." : "Status zurückgesetzt.");
     });
   });
+  const kig = el.querySelector("[data-kalign]");
+  if(kig) kig.addEventListener("click", async ()=>{ const i = getInv(); if(!i) return; const d = i.filename ? `aus „${i.filename}“` : "aus dieser Datei"; if(await kalIgnorierenFragen(dateiGruppe(i), d)) renderPruefPanel(el, getInv); });
+  const dpd = el.querySelector("[data-dateipdf]");
+  if(dpd) dpd.addEventListener("click", ()=>{ const i = getInv(); if(i) hinweisePdf(dateiGruppe(i), i.filename); });
   const kb = el.querySelector("[data-kalcheck]");
   if(kb) kb.addEventListener("click", async ()=>{
     const i = getInv(); if(!i) return;
     kb.disabled = true; kb.textContent = "Wird abgeglichen…";
     await ladeKontrolle();
-    const k = KONTROLLE.fehler ? null : await kalPruefen(i);
+    const k = KONTROLLE.fehler ? null : await kalPruefen(i, { erzwingen: true });
     toast(KONTROLLE.fehler ? "PE-KALENDER ist nicht erreichbar. Bitte später nochmals versuchen." : k ? (k.status === "ok" ? "✓ " : "⚠ ") + shortText(k.text, 110) : "Für diesen Lieferanten ist die Rechnungskontrolle nicht eingeschaltet.");
     renderPruefPanel(el, getInv); updateBadges();
   });
