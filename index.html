@@ -6079,12 +6079,21 @@ function bestProjectForAddress(addr){
 }
 
 function abKey(ab){ return `${ab.nr||""}|${ab.anr||""}`; }
+// Haupt-AB eines Nachtrags (Mehr-/Minderpreis) mit Haus. Eine andere AB mit derselben Nummer (z.B. Haus Ost/West) ist KEIN Nachtrag.
+function hauptABvon(p, ab){
+  if(!p || !ab || !ab.nachtrag) return null;
+  const c = x => String(x||"").replace(/[^0-9A-Za-z]/g,"");
+  const kand = (p.abs||[]).filter(a => !a.nachtrag && a.haus && a.nr === ab.nr && abKey(a) !== abKey(ab));
+  const genau = ab.zuAnr ? kand.filter(a => c(a.anr) === c(ab.zuAnr)) : kand;
+  const hs = new Set(genau.map(a => a.haus));
+  return hs.size === 1 ? genau[0] : null;
+}
 async function attachAB(projectId, ab){
   const p = DB.projects.find(x=>x.id===projectId);
   if(!p) throw new Error("Auftrag nicht gefunden.");
   const old = (p.abs||[]).find(a=>abKey(a)===abKey(ab));
   // Nachtrag ohne eigenes Haus: Haus der Haupt-AB uebernehmen
-  if(!ab.haus){ const parent = (p.abs||[]).find(a => a.nr===ab.nr && abKey(a)!==abKey(ab) && a.haus); if(parent) ab.haus = parent.haus; }
+  if(!ab.haus){ const parent = hauptABvon(p, ab); if(parent) ab.haus = parent.haus; }
   if(old){ // manuelle Kategorie-Zuordnungen einer frueheren Version uebernehmen
     ab.positionen.forEach(np=>{
       const op = (old.positionen||[]).find(o=>o.pos===np.pos && o.artikel===np.artikel);
@@ -6460,8 +6469,14 @@ function normHaus(s){
   if(/^[a-z0-9]{1,3}$/i.test(s)) return "Haus " + s.toUpperCase();
   return s;
 }
+const HAUS_RICHTUNG = { "süd":"SÜD", "sued":"SÜD", "nord":"NORD", "ost":"OST", "west":"WEST", "mitte":"MITTE" };
 function hausFromText(s){
-  const m = String(s||"").match(/\b(Haus|Gebäude|Geb\.|Block|Trakt)\s*([a-z]?[0-9]{1,3}[a-z]?|[a-z])\b/i);
+  const t = String(s||"");
+  // Himmelsrichtung als ganzes Wort: "Haus Süd" -> "Haus SÜD" (nicht "Haus S")
+  const r = t.match(/(?:^|[^A-Za-zÄÖÜäöüß])(Haus|Gebäude|Geb\.|Block|Trakt)\s*(Süd|Sued|Nord|Ost|West|Mitte)(?![A-Za-zÄÖÜäöüß0-9])/i);
+  if(r){ const k = r[1].toLowerCase(); return `${k.startsWith("geb") ? "Gebäude" : k[0].toUpperCase() + k.slice(1)} ${HAUS_RICHTUNG[r[2].toLowerCase()]}`; }
+  // Kurzbezeichnung nur, wenn danach kein weiterer Buchstabe folgt (auch keine Umlaute)
+  const m = t.match(/(?:^|[^A-Za-zÄÖÜäöüß])(Haus|Gebäude|Geb\.|Block|Trakt)\s*([a-z]?[0-9]{1,3}[a-z]?|[a-z])(?![A-Za-zÄÖÜäöüß0-9])/i);
   return m ? normHaus(m[1] + " " + m[2]) : "";
 }
 function stripHaus(s){
@@ -6498,8 +6513,9 @@ function detectInvoiceHaus(info, projectId){
   const p = DB.projects.find(x=>x.id===projectId);
   const anr = String(info.auftragsnummer || auftragsNrFromText(text) || "").replace(/[^0-9A-Za-z]/g,"");
   if(p && anr){
-    const ab = (p.abs||[]).find(a => a.haus && (a.nr === anr || String(a.anr||"").replace(/[^0-9A-Za-z]/g,"") === anr));
-    if(ab) return ab.haus;
+    const passend = (p.abs||[]).filter(a => a.nr === anr || String(a.anr||"").replace(/[^0-9A-Za-z]/g,"") === anr);
+    const hs = Array.from(new Set(passend.map(a => a.haus || "")));
+    if(hs.length === 1 && hs[0]) return hs[0];   // mehrere Haeuser mit derselben AB-Nummer: nicht raten
   }
   const fromObj = hausFromText(info.objekt);
   if(fromObj) return fromObj;
@@ -6529,6 +6545,7 @@ async function syncHousesWithABs(p){
   const invs = DB.invoices.filter(i=>i.projectId===p.id);
   for(const ab of (p.abs||[])){
     if(ab.haus) continue;
+    if((p.abs||[]).filter(a => a.nr === ab.nr && !a.nachtrag).length > 1) continue;   // mehrere ABs mit gleicher Nummer: nicht raten
     // AB ohne Haus: Rechnungen mit dieser AB-Nummer verraten das Haus
     const hs = Array.from(new Set(invs.filter(i => i.haus && String(i.auftragsnummer || auftragsNrFromText(i.rawText)).replace(/\D/g,"") === ab.nr).map(i=>i.haus)));
     if(hs.length === 1){ ab.haus = hs[0]; projChanged = true; }
@@ -6557,10 +6574,10 @@ async function addABsToProject(p0, files){
       const elsewhere = DB.projects.find(x=>x.id!==p.id && (x.abs||[]).some(a=>abKey(a)===abKey(ab)));
       if(elsewhere){ if(!confirm(`AB ${ab.nr} ist bereits bei „${elsewhere.name}“ hinterlegt. Hierher verschieben?`)){ bad.push(file.name); continue; } await detachAB(elsewhere.id, abKey(ab)); }
       const known = projectHouses(p);
-      const parentAB = (cur().abs||[]).find(a => a.nr===ab.nr && a.haus);
+      const parentAB = hauptABvon(cur(), ab);
       if(!ab.haus && parentAB) ab.haus = parentAB.haus;
       if(!ab.haus && (files.length > 1 || known.length || (p.abs||[]).length)){
-        const v = prompt(`Für welches Haus gilt die AB ${ab.nr}${ab.los ? " (Los " + ab.los + ")" : ""}?\nBaustelle: ${ab.baustelle || "?"}\n${known.length ? "Bekannte Häuser: " + known.join(", ") + "\n" : ""}Leer lassen = gilt für das ganze Objekt.`, "");
+        const v = prompt(`Für welches Haus gilt die AB ${ab.nr}${ab.los ? " (Los " + ab.los + ")" : ""}?\nBaustelle: ${ab.baustelle || "?"}${ab.bestellnr ? "\nBestellung: " + ab.bestellnr : ""}\n${known.length ? "Bekannte Häuser: " + known.join(", ") + "\n" : ""}Leer lassen = gilt für das ganze Objekt.`, "");
         if(v && v.trim()) ab.haus = normHaus(v);
       }
       if(ab.haus){ const c = cur(); c.haeuser = Array.from(new Set([...(c.haeuser||[]), ab.haus])); }
