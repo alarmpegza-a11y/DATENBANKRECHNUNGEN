@@ -2407,7 +2407,8 @@ async function appendReviewCard(parsed){
     sammel: parsed.sammel || null,
     ausmass: parsed.ausmass || null,
     auftragsnummer: String([parsed.auftragsnummer, auftragsNrFromText(parsed._rawText)].find(validPENr) || kalNrForInvoice({ objekt: parsed.objekt, lieferant: parsed.lieferant, datum: parsed.datum, projectId }) || auftragsNrOf(DB.projects.find(p=>p.id===projectId)) || ""),
-    haus: detectInvoiceHaus({ rawText: parsed._rawText, objekt: parsed.objekt, auftragsnummer: parsed.auftragsnummer }, projectId),
+    haus: detectInvoiceHaus({ rawText: parsed._rawText, objekt: parsed.objekt, auftragsnummer: parsed.auftragsnummer }, projectId)
+      || ((hausVorschlag({ items: parsed.items }, DB.projects.find(x => x.id === projectId)) || {}).haus || ""),
     rawText: String(parsed._rawText||"").slice(0, 30000),
     filename: parsed._filename || "",
     items: items.map(it=>({ id: it.id||uid("it"), category: it.category, label: it.label, menge: it.menge, einheit: it.einheit, preis: it.preis, ep: (it.ep!==undefined ? it.ep : null) })),
@@ -3270,6 +3271,8 @@ function renderProjectDetail(projectId){
 
     <div class="card" data-sec="overview">
       <h2>Kontrolle pro Leistung${selH ? ` – ${escapeHtml(selH)}` : ""}</h2>
+      ${selH ? (()=>{ const L = DB.invoices.filter(i => i.projectId===p.id && isActiveInvoice(i) && i.haus !== selH).map(i => [i, hausVorschlag(i, p)]).filter(([i, v]) => v && (v.haus === selH || (v.mehrere && v.mehrere.includes(selH))));
+        return L.length ? `<div class="fd warn" style="margin-bottom:12px;"><span class="fdi">💡</span><span>Diese Rechnungen zählen bei einem anderen Haus, passen nach den Mengen aber zu ${escapeHtml(selH)}:<br>${L.map(([i, v]) => `<b>${escapeHtml(i.rechnungsnr || "ohne Nr.")}</b> (jetzt ${escapeHtml(i.haus || "kein Haus")}): ${escapeHtml(v.text)}${v.haus ? ` <button class="small" data-hausvor="${i.id}" data-h="${escapeAttr(v.haus)}">→ ${escapeHtml(v.haus)}</button>` : ""}`).join("<br>")}</span></div>` : ""; })() : ""}
       ${houses.length ? `<div class="tabs" style="margin-top:-4px;"><button class="tab ${!selH?"active":""}" data-htab="">Ganzes Objekt</button>${houses.map(h=>`<button class="tab ${selH===h?"active":""}" data-htab="${escapeAttr(h)}">${escapeHtml(h)}${houseNeedsAB(p,h)?` <span class="tdot" style="margin:0 0 0 6px;"></span>`:""}</button>`).join("")}</div>
         ${selH && !abs.some(a=>a.haus===selH) ? `<div class="fd warn" style="margin-bottom:12px;"><span class="fdi">⚠</span><span>Für ${escapeHtml(selH)} ist keine eigene AB hinterlegt – Soll-Mengen gibt es hier nur, wenn eine AB diesem Haus zugeordnet ist.</span></div>` : ""}` : ""}
       ${(()=>{ const un = invs.filter(i=>(i.items||[]).some(it=>!itemAssigned(i, it))); return un.length ? `<div class="fd warn" style="margin-bottom:12px;"><span class="fdi">⚠</span><span>${un.reduce((s,i)=>s+(i.items||[]).filter(it=>!itemAssigned(i, it)).length,0)} Position(en) in ${un.length} Rechnung(en) sind keiner Leistung zugeordnet und fehlen in dieser Kontrolle: ${un.map(i=>`<a href="#" data-openunassigned="${escapeAttr(i.id)}">${escapeHtml(i.rechnungsnr||i.lieferant||"Rechnung")}</a>`).join(", ")} – bitte Kategorie wählen.</span></div>` : ""; })()}
@@ -3312,6 +3315,7 @@ function renderProjectDetail(projectId){
 
     <div class="card" data-sec="invoices">
       <h2>Rechnungen zu diesem Auftrag (${invs.length}) — Total CHF ${formatCHF(totalCHF)}</h2>
+      ${(()=>{ const n = invs.filter(i => { const v = hausVorschlag(i, p); return v && v.haus && v.haus !== i.haus; }).length; return n ? `<div class="fd warn" style="margin:6px 0 10px;"><span>💡 ${n === 1 ? "1 Rechnung passt" : n + " Rechnungen passen"} nach den Mengen besser zu einem anderen Haus. <button class="small primary" data-hausvorall>Alle Vorschläge übernehmen</button></span></div>` : ""; })()}
       ${invs.length ? `
       <div class="tablewrap"><table>
         <thead><tr><th>Datum</th><th>Lieferant</th><th>Rechnungsnr.</th><th>Haus</th><th>Positionen</th><th>Betrag CHF</th><th>Prüfung</th><th></th></tr></thead>
@@ -3321,7 +3325,11 @@ function renderProjectDetail(projectId){
               <td>${escapeHtml(inv.datum||"—")}</td>
               <td>${escapeHtml(inv.lieferant||"—")}</td>
               <td>${escapeHtml(inv.rechnungsnr||"—")}${sammelTag(inv)}${wvTag(inv)}</td>
-              <td><select class="hsel" data-invhaus="${inv.id}" style="${!inv.haus && (houses.length>1 || abs.some(a=>a.haus)) ? "border-color:var(--danger);" : ""}">${hausOptionsHtml(p, inv.haus||"")}</select></td>
+              <td><select class="hsel" data-invhaus="${inv.id}" style="${!inv.haus && (houses.length>1 || abs.some(a=>a.haus)) ? "border-color:var(--danger);" : ""}">${hausOptionsHtml(p, inv.haus||"")}</select>${(()=>{ const v = hausVorschlag(inv, p); if(!v) return "";
+                if(v.haus && v.haus !== inv.haus) return `<div class="fd warn" style="margin-top:4px;font-size:12px;padding:4px 8px;"><span>💡 ${escapeHtml(v.text)}. <button class="small" data-hausvor="${inv.id}" data-h="${escapeAttr(v.haus)}">→ ${escapeHtml(v.haus)}</button></span></div>`;
+                if(v.mehrere && !v.mehrere.includes(inv.haus || "-")) return `<div class="fd warn" style="margin-top:4px;font-size:12px;padding:4px 8px;"><span>💡 ${escapeHtml(v.text)}.</span></div>`;
+                if(v.mehrere) return `<div class="muted" style="margin-top:4px;font-size:12px;">ℹ ${escapeHtml(v.text)}. Zählt nur bei ${escapeHtml(inv.haus)}.</div>`;
+                return ""; })()}</td>
               <td>${invoiceNeedsReview(inv) ? `<span class="pill warn">⚠ Scan prüfen</span> ` : ""}${(inv.items||[]).map(it=>`<span class="tag">${escapeHtml(it.category)}: ${it.menge??"?"} ${escapeHtml(it.einheit||"")}</span>`).join(" ")}</td>
               <td class="num">${inv.total!=null?formatCHF(+inv.total):"—"}</td>
               <td>${findingsPill(inv)}</td>
@@ -3367,6 +3375,18 @@ function renderProjectDetail(projectId){
     toast(h ? `AB ${ab.nr} gilt jetzt für ${h}.` : `AB ${ab.nr} gilt für das ganze Objekt.`);
     renderProjectDetail(projectId);
   }));
+  const hausSetzen = async (inv, h) => { inv.haus = h; await saveInvoice(inv); };
+  mainEl.querySelectorAll("[data-hausvor]").forEach(b=>b.addEventListener("click", async ()=>{
+    const inv = DB.invoices.find(i=>i.id===b.dataset.hausvor); if(!inv) return;
+    await hausSetzen(inv, b.dataset.h); toast(`${inv.rechnungsnr || "Rechnung"} gilt jetzt für ${b.dataset.h}.`); renderProjectDetail(projectId);
+  }));
+  const hva = mainEl.querySelector("[data-hausvorall]");
+  if(hva) hva.addEventListener("click", async ()=>{
+    const L = DB.invoices.filter(i => i.projectId===p.id).map(i => [i, hausVorschlag(i, p)]).filter(([i, v]) => v && v.haus && v.haus !== i.haus);
+    if(!L.length || !confirm(L.map(([i, v]) => `${i.rechnungsnr || "ohne Nr."}: ${i.haus || "kein Haus"} → ${v.haus}`).join("\n") + "\n\nSo übernehmen?")) return;
+    for(const [i, v] of L) await hausSetzen(i, v.haus);
+    toast(`${L.length} Rechnung${L.length === 1 ? "" : "en"} umgeteilt.`); renderProjectDetail(projectId);
+  });
   mainEl.querySelectorAll("[data-invhaus]").forEach(sel=>sel.addEventListener("change", async ()=>{
     const inv = DB.invoices.find(i=>i.id===sel.dataset.invhaus); if(!inv) return;
     let h = sel.value;
@@ -6519,14 +6539,25 @@ function detectInvoiceHaus(info, projectId){
   }
   const fromObj = hausFromText(info.objekt);
   if(fromObj) return fromObj;
-  if(p){
-    for(const h of projectHouses(p)){
-      const id = h.replace(/^(Haus|Gebäude|Block|Trakt|Nr\.)\s*/i, "");
-      if(/[a-z]/i.test(id) && new RegExp("(^|[^A-Za-z0-9])" + id.replace(/[.*+?^${}()|[\]\\]/g,"\\$&") + "([^A-Za-z0-9]|$)").test(text)) return h;
-      if(new RegExp("\\bHaus\\s*" + id + "\\b", "i").test(text)) return h;
-    }
+  const ohneStr = text.replace(/hauserstrasse|hausmatt\w*|hausen\b/gi, "");
+  const alleHaeuser = Array.from(new Set(ohneStr.split("\n").map(hausFromText).filter(Boolean)));
+  if(alleHaeuser.length > 1) return "";   // Rechnung nennt mehrere Haeuser (z.B. "Haus Süd" und "Haus Ost"): nicht raten
+  if(p && alleHaeuser.length === 1){
+    // "Haus SÜD" im Text = "Haus S" im Auftrag (aeltere Bezeichnung)
+    const t0 = alleHaeuser[0], kurz = t0.replace(/^(\S+)\s+(SÜD|NORD|OST|WEST|MITTE)$/, (m, k, r) => k + " " + r[0]);
+    const h = projectHouses(p).find(x => x === t0) || projectHouses(p).find(x => x === kurz);
+    if(h) return h;
   }
-  const anyHaus = hausFromText(text.replace(/hauserstrasse|hausmatt\w*|hausen\b/gi, ""));
+  if(p){
+    const treffer = projectHouses(p).filter(h => {
+      const id = h.replace(/^(Haus|Gebäude|Block|Trakt|Nr\.)\s*/i, ""), esc = id.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+      if(id.length >= 2 && /[a-z]/i.test(id) && new RegExp("(^|[^A-Za-zÄÖÜäöüß0-9])" + esc + "([^A-Za-zÄÖÜäöüß0-9]|$)").test(text)) return true;
+      return new RegExp("(^|[^A-Za-zÄÖÜäöüß])Haus\\s*" + esc + "(?![A-Za-zÄÖÜäöüß0-9])", "i").test(text);
+    });
+    if(treffer.length === 1) return treffer[0];
+    if(treffer.length > 1) return "";   // mehrere Haeuser genannt (z.B. "Haus Süd" und "Haus Ost"): nicht raten
+  }
+  const anyHaus = alleHaeuser[0] || hausFromText(ohneStr);
   if(anyHaus) return anyHaus;
   const lines = text.split("\n").map(l=>l.trim());
   const bi = lines.findIndex(l => /^bereich\b/i.test(l) || /l[aä]nge\s+breite/i.test(l));
@@ -6537,6 +6568,29 @@ function detectInvoiceHaus(info, projectId){
     }
   }
   return "";
+}
+// Haus nach Mengen: Welches Haus hat laut AB genau diese Mengen (VW, TW, Beplankung, Ausflockung ...)?
+// Liefert { haus, text } wenn genau ein Haus passt, { mehrere:[h1,h2], text } wenn zwei Haeuser zusammen passen, sonst null.
+const HAUS_NEBEN = /^(Anfahrt|Entsorgung|Regie|Material|Diverses|Sonstiges)$/i;
+function hausVorschlag(inv, p){
+  if(!inv || !p) return null;
+  const hs = projectHouses(p).filter(h => (p.abs||[]).some(a => a.haus === h));
+  if(hs.length < 2) return null;
+  const soll = Object.fromEntries(hs.map(h => [h, abSoll(p, h)]));
+  const menge = {};
+  (inv.items||[]).forEach(it => { const c = it.category; if(c && !HAUS_NEBEN.test(c) && hs.some(h => soll[h][c])) menge[c] = (menge[c]||0) + (num(it.menge)||0); });
+  const cats = Object.keys(menge).filter(c => menge[c] > 0);
+  if(!cats.length) return null;
+  const s = (h, c) => soll[h][c] ? (+soll[h][c].menge || 0) : 0;
+  const gleich = (a, b) => b > 0 && Math.abs(a - b) <= Math.max(b * 0.04, 0.01);
+  const wie = list => cats.map(c => `${c} ${fmtQty(menge[c])} = Soll ${list.map(h => fmtQty(s(h, c))).join(" + ")}`).join(", ");
+  const genau = hs.filter(h => cats.every(c => gleich(menge[c], s(h, c))));
+  if(genau.length === 1) return { haus: genau[0], text: `Passt genau zum Soll von ${genau[0]} (${wie([genau[0]])})` };
+  if(genau.length) return null;
+  const paare = [];
+  for(let a = 0; a < hs.length; a++) for(let b = a + 1; b < hs.length; b++) if(cats.every(c => gleich(menge[c], s(hs[a], c) + s(hs[b], c)))) paare.push([hs[a], hs[b]]);
+  if(paare.length === 1) return { mehrere: paare[0], text: `Betrifft wohl ${paare[0].join(" und ")} zusammen (${wie(paare[0])})` };
+  return null;
 }
 // Nach dem Hinterlegen von ABs: Haeuser zwischen Rechnungen und ABs gegenseitig ergaenzen
 async function syncHousesWithABs(p){
@@ -6556,7 +6610,7 @@ async function syncHousesWithABs(p){
   }
   for(const inv of invs){
     if(inv.haus) continue;
-    const h = detectInvoiceHaus(inv, p.id);
+    const h = detectInvoiceHaus(inv, p.id) || (hausVorschlag(inv, p) || {}).haus;
     if(h){ inv.haus = h; await window.fb.setDocMerge("invoices", inv.id, { haus: h }); }
   }
 }
